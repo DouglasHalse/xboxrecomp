@@ -603,6 +603,38 @@ static void pad_touch_apply(int pad, uint8_t *out)
         xbox_pad_override(out);
 }
 
+/* xbox_PadAuto: a title-side driver (an autopilot) sets pad n's left stick
+ * and holds analog buttons (mask as in the report, bit n = byte 4 + n) on top
+ * of whatever the host pad reports; on = 0 hands the pad back. Applied last,
+ * so it wins over the host pad and the on-screen one. */
+static volatile long s_auto_on[4], s_auto_lx[4], s_auto_ly[4], s_auto_ana[4];
+
+void xbox_PadAuto(int pad, int on, int lx, int ly, unsigned analog_mask)
+{
+    if (pad < 0 || pad > 3)
+        return;
+    s_auto_lx[pad] = lx < -32767 ? -32767 : lx > 32767 ? 32767 : lx;
+    s_auto_ly[pad] = ly < -32767 ? -32767 : ly > 32767 ? 32767 : ly;
+    s_auto_ana[pad] = (long)(analog_mask & 0xFF);
+    s_auto_on[pad] = on;
+}
+
+static void pad_auto_apply(int pad, uint8_t *out)
+{
+    int16_t lx, ly;
+    int j;
+
+    if (pad < 0 || pad > 3 || !s_auto_on[pad])
+        return;
+    lx = (int16_t)s_auto_lx[pad];
+    ly = (int16_t)s_auto_ly[pad];
+    memcpy(&out[12], &lx, 2);
+    memcpy(&out[14], &ly, 2);
+    for (j = 0; j < 8; j++)
+        if (s_auto_ana[pad] & (1L << j))
+            out[4 + j] = 0xFF;
+}
+
 int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
     XBOX_INPUT_STATE state;
@@ -665,6 +697,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
         pad_script_apply(pad, out);
         pad_touch_apply(pad, out);
         xbox_UiPad(out, 20);
+        pad_auto_apply(pad, out);
         return 20;
     }
 
@@ -684,5 +717,6 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     pad_script_apply(pad, out);
     pad_touch_apply(pad, out);
     xbox_UiPad(out, 20);
+    pad_auto_apply(pad, out);
     return 20;
 }
