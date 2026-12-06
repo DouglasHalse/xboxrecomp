@@ -11,6 +11,11 @@
 #include "ui_overlay.h"
 #if defined(__ANDROID__)
 #include "touch_pad.h"
+#include <android/hardware_buffer.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #endif
 #include <pthread.h>
 #include <stdio.h>
@@ -182,6 +187,29 @@ static uint32_t *s_hi;
 static uint32_t  s_hi_w, s_hi_h;
 static int       s_hi_new;
 static double    s_hi_at;
+#if defined(__ANDROID__)
+static double now_ms(void);
+static void     *s_ahb;
+static uint32_t  s_ahb_w, s_ahb_h;
+static int       s_ahb_new;
+static double    s_ahb_at;
+
+void xbox_FramebufferPublishAHB(void *ahb, uint32_t w, uint32_t h)
+{
+    if (!ahb || !w || !h)
+        return;
+    AHardwareBuffer_acquire((AHardwareBuffer *)ahb);
+    pthread_mutex_lock(&s_hi_lock);
+    if (s_ahb)
+        AHardwareBuffer_release((AHardwareBuffer *)s_ahb);
+    s_ahb = ahb;
+    s_ahb_w = w;
+    s_ahb_h = h;
+    s_ahb_new = 1;
+    s_ahb_at = now_ms();
+    pthread_mutex_unlock(&s_hi_lock);
+}
+#endif
 
 static double now_ms(void);
 
@@ -550,6 +578,93 @@ static void *fb_thread(void *unused)
             __atomic_store_n(&s_client_h, ch, __ATOMIC_RELAXED);
         }
         pthread_mutex_lock(&s_hi_lock);
+#if defined(__ANDROID__)
+        if (s_ahb && now_ms() - s_ahb_at < 250.0) {
+            static SDL_Texture *ahb_tex;
+            static uint32_t ahb_tw, ahb_th;
+            static struct { void *ahb; uint32_t w, h; EGLImageKHR img; } egl_cache[8];
+            static int egl_cache_n;
+            static PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC p_get_ncb;
+            static PFNEGLCREATEIMAGEKHRPROC p_create_img;
+            static PFNEGLDESTROYIMAGEKHRPROC p_destroy_img;
+            static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC p_egl_tex;
+            static int egl_init;
+            void *ahb = s_ahb;
+            uint32_t aw = s_ahb_w, ah = s_ahb_h;
+            int fresh = s_ahb_new;
+            if (fresh)
+                AHardwareBuffer_acquire((AHardwareBuffer *)ahb);
+            s_ahb_new = 0;
+            pthread_mutex_unlock(&s_hi_lock);
+            if (!egl_init) {
+                egl_init = 1;
+                p_get_ncb = (PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+                p_create_img = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+                p_destroy_img = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+                p_egl_tex = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+            }
+            if (p_get_ncb && p_create_img && p_egl_tex) {
+                if (aw != ahb_tw || ah != ahb_th) {
+                    EGLDisplay dpy = eglGetCurrentDisplay();
+                    if (p_destroy_img && dpy != EGL_NO_DISPLAY) {
+                        for (int ci = 0; ci < egl_cache_n; ci++)
+                            if (egl_cache[ci].img != EGL_NO_IMAGE_KHR)
+                                p_destroy_img(dpy, egl_cache[ci].img);
+                    }
+                    egl_cache_n = 0;
+                    if (ahb_tex) SDL_DestroyTexture(ahb_tex);
+                    ahb_tw = aw; ahb_th = ah;
+                    ahb_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
+                                                SDL_TEXTUREACCESS_STATIC, (int)aw, (int)ah);
+                    SDL_RenderSetLogicalSize(ren, (int)aw, (int)ah);
+                    fresh = 1;
+                }
+                if (fresh && ahb_tex) {
+                    EGLImageKHR eimg = EGL_NO_IMAGE_KHR;
+                    for (int ci = 0; ci < egl_cache_n; ci++) {
+                        if (egl_cache[ci].ahb == ahb && egl_cache[ci].w == aw && egl_cache[ci].h == ah) {
+                            eimg = egl_cache[ci].img;
+                            break;
+                        }
+                    }
+                    if (eimg == EGL_NO_IMAGE_KHR) {
+                        EGLDisplay dpy = eglGetCurrentDisplay();
+                        EGLClientBuffer cb = p_get_ncb((const AHardwareBuffer *)ahb);
+                        static const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+                        if (dpy != EGL_NO_DISPLAY && cb)
+                            eimg = p_create_img(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cb, attrs);
+                        if (eimg != EGL_NO_IMAGE_KHR && egl_cache_n < 8) {
+                            egl_cache[egl_cache_n].ahb = ahb;
+                            egl_cache[egl_cache_n].w = aw;
+                            egl_cache[egl_cache_n].h = ah;
+                            egl_cache[egl_cache_n].img = eimg;
+                            egl_cache_n++;
+                        }
+                    }
+                    if (eimg != EGL_NO_IMAGE_KHR) {
+                        SDL_GL_BindTexture(ahb_tex, NULL, NULL);
+                        p_egl_tex(GL_TEXTURE_2D, (GLeglImageOES)eimg);
+                        SDL_GL_UnbindTexture(ahb_tex);
+                    }
+                }
+                if (fresh)
+                    AHardwareBuffer_release((AHardwareBuffer *)ahb);
+                if (ahb_tex) {
+                    SDL_RenderClear(ren);
+                    SDL_RenderCopy(ren, ahb_tex, NULL, NULL);
+                    if (!xbox_UiBlocksInput())
+                        touch_pad_render(ren);
+                    if (fps_overlay_on())
+                        fps_overlay_draw(ren, ahb_tw, ahb_th);
+                    SDL_RenderPresent(ren);
+                    goto shown;
+                }
+            } else if (fresh) {
+                AHardwareBuffer_release((AHardwareBuffer *)ahb);
+            }
+            pthread_mutex_lock(&s_hi_lock);
+        }
+#endif
         if (s_hi && now_ms() - s_hi_at < 250.0) {
             int fresh = s_hi_new;
             if (s_hi_w != hi_w || s_hi_h != hi_h) {

@@ -531,7 +531,11 @@ int xa2_init(void)
     want.freq     = XA2_SAMPLE_RATE;
     want.format   = AUDIO_S16LSB;
     want.channels = XA2_CHANNELS;
+#ifdef __ANDROID__
+    want.samples  = 1024;             /* ~21 ms AAudio period prevents callback starvation */
+#else
     want.samples  = 512;              /* device period, ~11 ms */
+#endif
     want.callback = NULL;             /* queue mode: SDL_QueueAudio */
     g_sdl_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (!g_sdl_dev) {
@@ -577,6 +581,19 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     queued = sdl_queued(num_samples);
     if (queued == 0 && g_sdl_frames_written)
         g_sdl_underruns++;
+#ifdef __ANDROID__
+    if (num_samples <= 256 && queued == 0) {
+        static const int16_t silence[256 * 4][2];
+        SDL_QueueAudio(g_sdl_dev, silence,
+                       (Uint32)(4 * num_samples * XA2_CHANNELS * sizeof(int16_t)));
+        if (g_sdl_frames_written)
+            g_sdl_refills++;
+        queued = 4;
+    }
+    if (queued < g_sdl_min_queued)
+        g_sdl_min_queued = queued;
+    max_queued = num_samples <= 256 ? 24 : 6;
+#else
     if (num_samples <= 256 && queued <= 1) {
         static const int16_t silence[256 * 7][2];
         SDL_QueueAudio(g_sdl_dev, silence,
@@ -588,6 +605,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     if (queued < g_sdl_min_queued)
         g_sdl_min_queued = queued;
     max_queued = num_samples <= 256 ? 12 : 3;
+#endif
     if (queued >= max_queued) { g_sdl_drops++; return 0; }
     if (SDL_QueueAudio(g_sdl_dev, samples,
                        (Uint32)(num_samples * XA2_CHANNELS * sizeof(int16_t))) != 0)
