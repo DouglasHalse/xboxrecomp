@@ -430,6 +430,12 @@ static void fb_toggle_fullscreen(HWND h)
  * (fewer: the window loop missed some), MAX = the longest gap between two
  * flips. A 5x7 pixel font, scaled with the image. */
 static volatile LONG s_overlay = -1;
+
+/* A port's own screen turns the counter on and off (ui_overlay.h). */
+void xbox_FramebufferSetFpsOverlay(int on)
+{
+    InterlockedExchange(&s_overlay, on ? 1 : 0);
+}
 static LONG s_pres_shown, s_pres_loops;  /* window thread only */
 static double s_pres_work, s_pres_work_max, s_pres_present;
 

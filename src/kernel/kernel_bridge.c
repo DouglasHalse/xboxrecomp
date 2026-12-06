@@ -2546,6 +2546,57 @@ static void bridge_HalReadSMCTrayState(void)
  *
  * Returns 1 if the routine was found and called.
  */
+static double dpc_now_ms(void)
+{
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+
+    if (!freq.QuadPart)
+        QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+/* A deferred routine that never returns stops every timer in the guest -- the
+ * audio stream among them -- and from outside that is a frozen game with one
+ * thread spinning. These say which routine, and for how long. */
+static volatile uint32_t g_dpc_cur_routine;
+static volatile double   g_dpc_cur_since;
+static volatile unsigned long g_dpc_runs;
+
+/* For a port's thread dump: is a deferred routine running, and since when? */
+int kernel_dpc_current(uint32_t *routine, double *run_ms)
+{
+    if (!g_dpc_cur_routine)
+        return 0;
+    if (routine)
+        *routine = g_dpc_cur_routine;
+    if (run_ms)
+        *run_ms = dpc_now_ms() - g_dpc_cur_since;
+    return 1;
+}
+
+static DWORD WINAPI dpc_watchdog_thread(LPVOID unused)
+{
+    double last_log = 0;
+
+    (void)unused;
+    for (;;) {
+        double now;
+        Sleep(1000);
+        now = dpc_now_ms();
+        if (g_dpc_cur_routine && g_dpc_cur_since > 0 &&
+            now - g_dpc_cur_since > 3000 && now - last_log > 5000) {
+            fprintf(stderr, "[DPC] routine %08X has been running for %.0f ms (%lu run)%s\n",
+                    g_dpc_cur_routine, now - g_dpc_cur_since, g_dpc_runs,
+                    g_dpc_runs == 1 ? "" : "s");
+            fflush(stderr);
+            last_log = now;
+        }
+    }
+    return 0;
+}
+
 static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
 {
     uint32_t routine, context;
@@ -2578,7 +2629,11 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
         g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = dpc_va;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
+        g_dpc_runs++;
+        g_dpc_cur_routine = routine;
+        g_dpc_cur_since = dpc_now_ms();
         { int _irql = xbox_IrqlEnterInterrupt(2); fn(); xbox_IrqlLeaveInterrupt(_irql); }
+        g_dpc_cur_routine = 0;
         callback_regs_restore(&saved, 0);
     }
     return 1;
@@ -4072,6 +4127,7 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
         InitializeCriticalSection(&g_timer_lock);
         g_timer_started = 1;
         CloseHandle(CreateThread(NULL, 0, kernel_timer_thread, NULL, 0, NULL));
+        CloseHandle(CreateThread(NULL, 0, dpc_watchdog_thread, NULL, 0, NULL));
     }
 
     EnterCriticalSection(&g_timer_lock);

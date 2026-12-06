@@ -32,6 +32,9 @@ static volatile int  s_flips, s_frame_draws;
 /* The window's client area in pixels (see fb_present.c). */
 static volatile int s_client_w, s_client_h;
 
+/* No frame counter in this presenter; the port's setting is still accepted. */
+void xbox_FramebufferSetFpsOverlay(int on) { (void)on; }
+
 int xbox_FramebufferClientSize(int *w, int *h)
 {
     int cw = __atomic_load_n(&s_client_w, __ATOMIC_RELAXED);
@@ -477,13 +480,30 @@ void xbox_FramebufferWindowStart(void)
 
     if (!getenv("RECOMP_FB_WINDOW"))
         return;
+#if defined(__ANDROID__)
+    /* SDL video belongs to the thread SDLActivity started (the one running
+     * SDL_main), and the game runs on its own thread there: the loop is run
+     * by xbox_FramebufferWindowRunHere() instead of a thread of ours. */
+    return;
+#else
     if (__sync_val_compare_and_swap(&s_fb_running, 0, 1) != 0)
         return;
     if (pthread_create(&th, NULL, fb_thread, NULL) == 0)
         pthread_detach(th);
     else
         s_fb_running = 0;
+#endif
 }
+
+#if defined(__ANDROID__)
+/* Run the window/event/blit loop on the calling thread (src/android/sdl_main.c
+ * calls this from SDL_main's thread after starting the game). */
+void xbox_FramebufferWindowRunHere(void)
+{
+    s_fb_running = 1;
+    fb_thread(NULL);
+}
+#endif
 #endif /* !_WIN32 */
 
 /* No overlay in this presenter: the message goes to the log. */
