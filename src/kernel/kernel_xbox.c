@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /* ============================================================================
  * Exported Data Objects
@@ -219,6 +221,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
     if (!Value)
         return STATUS_INVALID_PARAMETER;
     tz_init();
+    {
+        static int trace = -1;
+        if (trace < 0)
+            trace = getenv("RECOMP_NV_TRACE") != NULL;
+        if (trace)
+            fprintf(stderr, "  [NV] query index 0x%02X len %u\n", (unsigned)ValueIndex, (unsigned)ValueLength);
+    }
 
     xbox_log(XBOX_LOG_DEBUG, XBOX_LOG_XBOX,
         "ExQueryNonVolatileSetting: index=0x%02X len=%u", ValueIndex, ValueLength);

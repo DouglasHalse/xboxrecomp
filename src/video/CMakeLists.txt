@@ -3,6 +3,8 @@ add_library(xbox_video STATIC
     video_player.c
     video_pump.c
     fb_present.c
+    fb_gamma.c
+    ui_overlay.c            # the port's own screens, drawn over the frame
 )
 target_include_directories(xbox_video PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -19,6 +21,9 @@ if(WIN32)
     target_sources(xbox_video PRIVATE gpu_present.c)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                           d3d11 dxgi dxguid d3dcompiler)
+elseif(EMSCRIPTEN)
+    # The browser page draws the frames (fb_present_web.c).
+    target_sources(xbox_video PRIVATE fb_present_web.c)
 else()
     # The framebuffer window on POSIX hosts: SDL2, on the process main thread
     # (fb_present_sdl.c), which then also pumps the events the game
@@ -26,4 +31,10 @@ else()
     find_package(SDL2 REQUIRED)
     target_sources(xbox_video PRIVATE fb_present_sdl.c)
     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
+    if(ANDROID)
+        # On-screen controls, drawn by the SDL presenter; and the header is
+        # spelled <SDL2/SDL.h>, so a prefixed SDL2 needs its parent on the path.
+        target_sources(xbox_video PRIVATE touch_pad.c)
+        target_include_directories(xbox_video PRIVATE "${SDL2_INCLUDE_DIRS}/..")
+    endif()
 endif()

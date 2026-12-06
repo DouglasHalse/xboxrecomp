@@ -36,10 +36,20 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max);
 /* Fill in pad `pad`'s 20-byte input report. Returns the byte count written. */
 int usb_gamepad_report(int pad, uint8_t *out, int max);
 
+/* The on-screen pad (video/touch_pad.c) merges its state into pad 1's report
+ * here, so the guest reads it exactly like a controller. Pad 0 only. */
+extern void (*volatile xbox_pad_override)(uint8_t *report20);
+
 /* The address the host assigned pad `pad` with SET_ADDRESS, 0 until it does,
  * and whether it has been configured. */
 uint8_t usb_gamepad_address(int pad);
 int usb_gamepad_configured(int pad);
+
+/* Press buttons from inside the process: one RECOMP_PAD_LIVE line
+ * ("a", "right:120", "p2-start"), scheduled after whatever is queued. Single
+ * producer thread. Returns 0 if the queue (32 lines) is full. */
+int xbox_PadInject(const char *line);
+void xbox_PadAuto(int pad, int on, int lx, int ly, unsigned analog_mask);
 
 /* Up to four pads, one per Xbox controller port. Pad n is driven by host
  * XInput pad n and by pad-script steps prefixed "p<n+1>-". */

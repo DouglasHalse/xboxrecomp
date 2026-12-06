@@ -24,7 +24,9 @@
 #pragma comment(lib, "ole32.lib")
 
 #define XA2_SAMPLE_RATE   48000
-#define XA2_CHANNELS      2
+#define XA2_CHANNELS      g_xa2_ch      /* 2, or 6 with RECOMP_AUDIO_CHANNELS=6 */
+#define XA2_MAX_CHANNELS  6
+static int g_xa2_ch = 2;
 /* Device buffer size and count. Defaults 512 x 4 (10.7 ms each, 43 ms
  * worst case queued); RECOMP_AUDIO_BUF_SAMPLES and RECOMP_AUDIO_BUF_COUNT
  * override them at xa2_init, clamped to the static storage below. */
@@ -59,7 +61,59 @@ static IXAudio2SourceVoice    *g_xa2_source = NULL;
  * XA2_NUM_BUFS slots the staging buffer was the oldest queued one, and
  * filling it overwrote audio the device had not played yet. */
 #define XA2_RING (XA2_NUM_BUFS + 1)
-static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX][2];
+static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX][XA2_MAX_CHANNELS];
+
+/* 5.1 (RECOMP_AUDIO_CHANNELS=6): the mixdown (apu_dsp.c) pushes centre, LFE
+ * and the rears beside each front pair it produces, in the same order; the
+ * submit takes them back one per sample. */
+#define SUR_FIFO 16384
+static int16_t  g_sur[SUR_FIFO][4];
+static unsigned g_sur_r, g_sur_w;
+
+int xa2_channels(void)
+{
+    static int ch = -1;
+    if (ch < 0) {
+        const char *e = getenv("RECOMP_AUDIO_CHANNELS");
+        ch = e && atoi(e) == 6 ? 6 : 2;
+    }
+    return ch;
+}
+
+void xa2_surround_push(const int16_t *s4, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (g_sur_w - g_sur_r >= SUR_FIFO)
+            g_sur_r++;                  /* nobody is taking them: keep the newest */
+        memcpy(g_sur[g_sur_w % SUR_FIFO], s4 + 4 * i, 8);
+        g_sur_w++;
+    }
+}
+
+/* RECOMP_MUTE=1 (scripted test runs): silence goes to the device, at the
+ * very end -- the mix, its timing and the RECOMP_AUDIO_WAV tap are as
+ * usual, so a muted run can still be checked for sound. */
+static int xa2_muted(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("RECOMP_MUTE");
+        m = e && *e && *e != '0';
+    }
+    return m;
+}
+
+static void sur_pop(int16_t out[4])
+{
+    if (g_sur_r != g_sur_w) {
+        memcpy(out, g_sur[g_sur_r % SUR_FIFO], 8);
+        g_sur_r++;
+    } else
+        memset(out, 0, 8);
+}
+
+
 static int                     g_xa2_next_buf = 0;
 static int                     g_xa2_fill = 0;  /* samples staged in bufs[next_buf] */
 static unsigned  g_xa2_underruns;
@@ -75,6 +129,7 @@ int xa2_init(void)
     WAVEFORMATEX wfx = { 0 };
 
     if (g_xa2_initialized) return 1;
+    g_xa2_ch = xa2_channels();
 
     g_xa2_buf_samples = xa2_env_int("RECOMP_AUDIO_BUF_SAMPLES",
                                     XA2_BUF_SAMPLES_DEFAULT,
@@ -128,9 +183,19 @@ int xa2_init(void)
     g_xa2_initialized = 1;
     g_xa2_frames_written = 0;
 
-    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
-            XA2_SAMPLE_RATE, XA2_NUM_BUFS, XA2_BUF_SAMPLES,
+    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
+            XA2_SAMPLE_RATE, g_xa2_ch == 6 ? "5.1" : "stereo", XA2_NUM_BUFS, XA2_BUF_SAMPLES,
             1000.0 * XA2_NUM_BUFS * XA2_BUF_SAMPLES / XA2_SAMPLE_RATE);
+    {
+        /* What the default output device takes (the mix is mapped or
+         * downmixed to it). */
+        XAUDIO2_VOICE_DETAILS vd;
+        DWORD mask = 0;
+        IXAudio2MasteringVoice_GetVoiceDetails(g_xa2_master, &vd);
+        IXAudio2MasteringVoice_GetChannelMask(g_xa2_master, &mask);
+        fprintf(stderr, "[XA2] output device: %u channels at %u Hz (speaker mask 0x%lX)\n",
+                (unsigned)vd.InputChannels, (unsigned)vd.InputSampleRate, (unsigned long)mask);
+    }
     return 1;
 
 fail:
@@ -186,10 +251,27 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
         idx = g_xa2_next_buf;
         n = XA2_BUF_SAMPLES - g_xa2_fill;
         if (n > num_samples) n = num_samples;
-        memcpy(g_xa2_bufs[idx][g_xa2_fill], samples,
-               n * XA2_CHANNELS * sizeof(int16_t));
+        /* samples are always the stereo front pair; 5.1 adds the pushed
+         * centre/LFE/rears beside each. */
+        if (xa2_muted()) {
+            memset(g_xa2_bufs[idx][g_xa2_fill], 0, (size_t)n * XA2_MAX_CHANNELS * sizeof(int16_t));
+        } else if (g_xa2_ch == 6) {
+            int k;
+            for (k = 0; k < n; k++) {
+                int16_t *o = g_xa2_bufs[idx][g_xa2_fill + k];
+                o[0] = samples[2 * k];
+                o[1] = samples[2 * k + 1];
+                sur_pop(o + 2);
+            }
+        } else {
+            int k;
+            for (k = 0; k < n; k++) {
+                g_xa2_bufs[idx][g_xa2_fill + k][0] = samples[2 * k];
+                g_xa2_bufs[idx][g_xa2_fill + k][1] = samples[2 * k + 1];
+            }
+        }
         g_xa2_fill += n;
-        samples += n * XA2_CHANNELS;
+        samples += n * 2;
         num_samples -= n;
         if (g_xa2_fill < XA2_BUF_SAMPLES)
             break;
@@ -199,6 +281,14 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
                                      XAUDIO2_VOICE_NOSAMPLESPLAYED);
         if ((int)state.BuffersQueued >= XA2_NUM_BUFS) { ok = 0; continue; }
 
+        if (g_xa2_ch != XA2_MAX_CHANNELS) {
+            /* pack the rows to g_xa2_ch channels in place (front to back) */
+            int16_t *flat = &g_xa2_bufs[idx][0][0];
+            int k, c;
+            for (k = 0; k < XA2_BUF_SAMPLES; k++)
+                for (c = 0; c < g_xa2_ch; c++)
+                    flat[k * g_xa2_ch + c] = g_xa2_bufs[idx][k][c];
+        }
         memset(&xbuf, 0, sizeof(xbuf));
         xbuf.AudioBytes = XA2_BUF_SAMPLES * XA2_CHANNELS * sizeof(int16_t);
         xbuf.pAudioData = (const BYTE *)g_xa2_bufs[idx];
@@ -272,7 +362,7 @@ uint64_t xa2_samples_played(void)
 
 #else /* !_WIN32: apu_sdl2.c implements the same contract over SDL2 */
 
-/* ISO C wants at least one declaration in a translation unit. */
-typedef int apu_xaudio2_posix_unused;
+int xa2_channels(void) { return 2; }      /* 5.1: Windows (XAudio2) only */
+void xa2_surround_push(const int16_t *s4, int n) { (void)s4; (void)n; }
 
 #endif /* _WIN32 */

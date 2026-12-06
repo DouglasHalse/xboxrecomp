@@ -20,11 +20,18 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
+#include <wincodec.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "gpu_present.h"
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 
 static ID3D11Device             *s_dev;
 static ID3D11DeviceContext      *s_ctx;
@@ -35,6 +42,172 @@ static ID3D11ShaderResourceView *s_srv;
 static ID3D11SamplerState       *s_samp;
 static ID3D11VertexShader       *s_vs;
 static ID3D11PixelShader        *s_ps;
+static ID3D11PixelShader        *s_ps_gamma;   /* + the title's gamma ramp */
+static ID3D11Texture2D          *s_lut;        /* 256 x 1, the ramp (fb_gamma.c) */
+static ID3D11ShaderResourceView *s_lut_srv;
+static unsigned                  s_lut_serial = ~0u;
+static char                      s_capture[MAX_PATH];  /* gpu_present_capture: pending */
+static volatile LONG             s_capture_pending;
+
+/* The next presented image (back buffer: letterbox, overlay and gamma
+ * included -- what the window shows) as a PNG (path ending in .png) or a
+ * 24-bit BMP, written on a thread of its own. RECOMP_SNAP_PRESENTED=1
+ * routes the snapshot trigger here (fb_present.c). */
+void gpu_present_capture(const char *path)
+{
+    strncpy(s_capture, path, sizeof s_capture - 1);
+    s_capture[sizeof s_capture - 1] = 0;
+    InterlockedExchange(&s_capture_pending, 1);
+}
+
+/* A captured frame written to disk on its own thread: a PNG (Windows' own
+ * encoder, WIC) when the path ends in .png -- compressing 5120x1440 takes
+ * a while, and the window thread must not wait for it -- else a BMP. */
+typedef struct {
+    char path[MAX_PATH];
+    uint8_t *px;                        /* BGRA, top-down, w * 4 bytes a row */
+    uint32_t w, h;
+} CaptureJob;
+
+static int path_is_png(const char *p)
+{
+    size_t n = strlen(p);
+    return n > 4 && !_stricmp(p + n - 4, ".png");
+}
+
+static int write_png(const CaptureJob *j)
+{
+    IWICImagingFactory *fac = NULL;
+    IWICStream *st = NULL;
+    IWICBitmapEncoder *enc = NULL;
+    IWICBitmapFrameEncode *fr = NULL;
+    IPropertyBag2 *props = NULL;
+    WCHAR wpath[MAX_PATH];
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+    uint8_t *bgr = NULL;
+    uint32_t stride = j->w * 3, y, x;
+    int ok = 0;
+    MultiByteToWideChar(CP_ACP, 0, j->path, -1, wpath, MAX_PATH);
+    if (!(bgr = (uint8_t *)malloc((size_t)stride * j->h)))
+        return 0;
+    for (y = 0; y < j->h; y++) {                /* drop the alpha byte */
+        const uint8_t *s = j->px + (size_t)y * j->w * 4;
+        uint8_t *d = bgr + (size_t)y * stride;
+        for (x = 0; x < j->w; x++, s += 4, d += 3) {
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+        }
+    }
+    if (SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                   &IID_IWICImagingFactory, (void **)&fac))
+        && SUCCEEDED(IWICImagingFactory_CreateStream(fac, &st))
+        && SUCCEEDED(IWICStream_InitializeFromFilename(st, wpath, GENERIC_WRITE))
+        && SUCCEEDED(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &enc))
+        && SUCCEEDED(IWICBitmapEncoder_Initialize(enc, (IStream *)st, WICBitmapEncoderNoCache))
+        && SUCCEEDED(IWICBitmapEncoder_CreateNewFrame(enc, &fr, &props))
+        && SUCCEEDED(IWICBitmapFrameEncode_Initialize(fr, props))
+        && SUCCEEDED(IWICBitmapFrameEncode_SetSize(fr, j->w, j->h))
+        && SUCCEEDED(IWICBitmapFrameEncode_SetPixelFormat(fr, &fmt))
+        && IsEqualGUID(&fmt, &GUID_WICPixelFormat24bppBGR)
+        && SUCCEEDED(IWICBitmapFrameEncode_WritePixels(fr, j->h, stride, stride * j->h, bgr))
+        && SUCCEEDED(IWICBitmapFrameEncode_Commit(fr))
+        && SUCCEEDED(IWICBitmapEncoder_Commit(enc)))
+        ok = 1;
+    if (props) IPropertyBag2_Release(props);
+    if (fr) IWICBitmapFrameEncode_Release(fr);
+    if (enc) IWICBitmapEncoder_Release(enc);
+    if (st) IWICStream_Release(st);
+    if (fac) IWICImagingFactory_Release(fac);
+    free(bgr);
+    return ok;
+}
+
+static void write_bmp(const CaptureJob *j)
+{
+    FILE *f = fopen(j->path, "wb");
+    uint32_t row = (j->w * 3u + 3u) & ~3u, img = row * j->h, total = 54u + img, y, x;
+    uint8_t hdr[54] = {'B', 'M'}, *line;
+    if (!f)
+        return;
+    memcpy(hdr + 2, &total, 4); hdr[10] = 54; hdr[14] = 40;
+    memcpy(hdr + 18, &j->w, 4); memcpy(hdr + 22, &j->h, 4);
+    hdr[26] = 1; hdr[28] = 24; memcpy(hdr + 34, &img, 4);
+    fwrite(hdr, 1, 54, f);
+    line = (uint8_t *)calloc(1, row);
+    for (y = j->h; line && y-- > 0;) {          /* BMP rows go bottom-up */
+        const uint8_t *src = j->px + (size_t)y * j->w * 4;
+        for (x = 0; x < j->w; x++) {
+            line[x * 3] = src[x * 4]; line[x * 3 + 1] = src[x * 4 + 1];
+            line[x * 3 + 2] = src[x * 4 + 2];
+        }
+        fwrite(line, 1, row, f);
+    }
+    free(line);
+    fclose(f);
+}
+
+static DWORD WINAPI capture_write_thread(LPVOID arg)
+{
+    CaptureJob *j = (CaptureJob *)arg;
+    HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    char final_path[MAX_PATH];
+    int png = path_is_png(j->path);
+    /* written under a temporary name, renamed when complete: whoever waits
+     * for the file (live.ps1 snap) never reads half of it */
+    snprintf(final_path, sizeof final_path, "%s", j->path);
+    snprintf(j->path, sizeof j->path, "%s.part", final_path);
+    if (!png || !write_png(j)) {
+        if (png)
+            fprintf(stderr, "[FBWIN] PNG encoder failed: %s written as BMP data\n", final_path);
+        write_bmp(j);
+    }
+    MoveFileExA(j->path, final_path, MOVEFILE_REPLACE_EXISTING);
+    if (SUCCEEDED(co))
+        CoUninitialize();
+    free(j->px);
+    free(j);
+    return 0;
+}
+
+static void capture_back_buffer(void)
+{
+    ID3D11Texture2D *back = NULL, *stg = NULL;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    CaptureJob *j;
+    if (FAILED(IDXGISwapChain_GetBuffer(s_chain, 0, &IID_ID3D11Texture2D, (void **)&back)))
+        return;
+    ID3D11Texture2D_GetDesc(back, &td);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &stg))) {
+        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)stg, (ID3D11Resource *)back);
+        if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &m))) {
+            /* only the copy here; encoding and writing on a thread of its own */
+            if ((j = (CaptureJob *)calloc(1, sizeof *j)) != NULL
+                && (j->px = (uint8_t *)malloc((size_t)td.Width * 4 * td.Height)) != NULL) {
+                uint32_t y;
+                snprintf(j->path, sizeof j->path, "%s", s_capture);
+                j->w = td.Width;
+                j->h = td.Height;
+                for (y = 0; y < td.Height; y++)
+                    memcpy(j->px + (size_t)y * td.Width * 4, (const uint8_t *)m.pData + (size_t)y * m.RowPitch,
+                           (size_t)td.Width * 4);
+                {
+                    HANDLE th = CreateThread(NULL, 0, capture_write_thread, j, 0, NULL);
+                    if (th)
+                        CloseHandle(th);
+                    else
+                        capture_write_thread(j);
+                }
+            } else if (j) {
+                free(j);
+            }
+            ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)stg, 0);
+        }
+        ID3D11Texture2D_Release(stg);
+    }
+    ID3D11Texture2D_Release(back);
+}
 static HWND                      s_hwnd;
 static uint32_t                  s_w, s_h;      /* frame size */
 static uint32_t                  s_bw, s_bh;    /* back buffer (client) size */
@@ -46,7 +219,11 @@ static const char s_hlsl[] =
     "struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
     "V vs(uint i : SV_VertexID) { V o; float2 q = float2((i << 1) & 2, i & 2);\n"
     "  o.uv = q; o.p = float4(q * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
-    "float4 ps(V i) : SV_Target { return float4(t.Sample(s, i.uv).rgb, 1); }\n";
+    "float4 ps(V i) : SV_Target { return float4(t.Sample(s, i.uv).rgb, 1); }\n"
+    "Texture2D lut : register(t1);\n"
+    "float4 psg(V i) : SV_Target { int3 c = int3(saturate(t.Sample(s, i.uv).rgb) * 255.0 + 0.5);\n"
+    "  return float4(lut.Load(int3(c.r, 0, 0)).r, lut.Load(int3(c.g, 0, 0)).g,\n"
+    "                lut.Load(int3(c.b, 0, 0)).b, 1); }\n";
 
 int gpu_present_enabled(void)
 {
@@ -99,7 +276,8 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     D3D11_SAMPLER_DESC smp;
     ID3DBlob *vsb, *psb;
     HRESULT hr;
-    const char *v = getenv("RECOMP_PRESENT_VSYNC"), *f = getenv("RECOMP_PRESENT_FILTER");
+    const char *v = getenv("RECOMP_VSYNC"), *f = getenv("RECOMP_PRESENT_FILTER");
+    if (!v) v = getenv("RECOMP_PRESENT_VSYNC");   /* upstream's name */
 
     if (v && v[0] == '0')
         s_vsync = 0;
@@ -145,6 +323,25 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     smp.MaxLOD = D3D11_FLOAT32_MAX;
     vsb = compile("vs", "vs_4_0");
     psb = compile("ps", "ps_4_0");
+    {
+        ID3DBlob *pgb = compile("psg", "ps_4_0");
+        D3D11_TEXTURE2D_DESC ld;
+        ZeroMemory(&ld, sizeof ld);
+        ld.Width = 256; ld.Height = 1; ld.MipLevels = 1; ld.ArraySize = 1;
+        ld.Format = DXGI_FORMAT_B8G8R8A8_UNORM; ld.SampleDesc.Count = 1;
+        ld.Usage = D3D11_USAGE_DEFAULT; ld.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (!pgb
+            || FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(pgb),
+                                                     ID3D10Blob_GetBufferSize(pgb), NULL, &s_ps_gamma))
+            || FAILED(ID3D11Device_CreateTexture2D(s_dev, &ld, NULL, &s_lut))
+            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_lut, NULL, &s_lut_srv))) {
+            /* no GPU gamma: gpu_present_frame_gamma falls back to the CPU */
+            if (s_ps_gamma) { ID3D11PixelShader_Release(s_ps_gamma); s_ps_gamma = NULL; }
+            if (s_lut_srv) { ID3D11ShaderResourceView_Release(s_lut_srv); s_lut_srv = NULL; }
+            if (s_lut) { ID3D11Texture2D_Release(s_lut); s_lut = NULL; }
+        }
+        if (pgb) ID3D10Blob_Release(pgb);
+    }
     if (!vsb || !psb || !make_rtv()
         || FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_frame))
         || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_frame, NULL, &s_srv))
@@ -167,10 +364,70 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     return 1;
 }
 
+/* A frame of another size (the renderer's own, higher-resolution image):
+ * the texture is recreated at that size first. */
+static int present_draw(const uint32_t *pixels, int gamma);
+
+int gpu_present_frame_size(const uint32_t *pixels, uint32_t width, uint32_t height)
+{
+    return gpu_present_frame_gamma(pixels, width, height, 0);
+}
+
+/* gamma: apply the title's ramp (fb_gamma.c) in the shader -- for frames
+ * the caller has not already put through xbox_FramebufferApplyGamma. The
+ * pixels are read before this returns. */
+int gpu_present_frame_gamma(const uint32_t *pixels, uint32_t width, uint32_t height, int gamma)
+{
+    if (!s_dev || !width || !height)
+        return 0;
+    if (width != s_w || height != s_h) {
+        D3D11_TEXTURE2D_DESC td;
+        if (s_srv)   { ID3D11ShaderResourceView_Release(s_srv); s_srv = NULL; }
+        if (s_frame) { ID3D11Texture2D_Release(s_frame);        s_frame = NULL; }
+        ZeroMemory(&td, sizeof td);
+        td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_frame))
+            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_frame, NULL, &s_srv)))
+            return 0;
+        s_w = width; s_h = height;
+        fprintf(stderr, "  [D3D] frame size now %ux%u\n", width, height);
+    }
+    if (gamma && !s_ps_gamma) {
+        /* no GPU gamma: the CPU pass on a copy (the pixels are the caller's) */
+        extern void xbox_FramebufferApplyGamma(uint32_t *px, size_t n);
+        static uint32_t *tmp;
+        static size_t cap;
+        size_t n = (size_t)width * height;
+        if (cap < n) { free(tmp); tmp = (uint32_t *)malloc(n * 4); cap = tmp ? n : 0; }
+        if (!tmp)
+            return 0;
+        memcpy(tmp, pixels, n * 4);
+        xbox_FramebufferApplyGamma(tmp, n);
+        return present_draw(tmp, 0);
+    }
+    if (gamma) {
+        extern unsigned xbox_FramebufferGammaSerial(void);
+        extern unsigned xbox_FramebufferGammaTexels(uint32_t *out256);
+        if (xbox_FramebufferGammaSerial() != s_lut_serial) {
+            uint32_t t[256];
+            s_lut_serial = xbox_FramebufferGammaTexels(t);
+            ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_lut, 0, NULL, t, 1024, 0);
+        }
+    }
+    return present_draw(pixels, gamma);
+}
+
+int gpu_present_frame(const uint32_t *pixels)
+{
+    return present_draw(pixels, 0);
+}
+
 /* Returns 0 when nothing was shown: the window is occluded or the display
  * is off, and Present does not wait for vsync then -- the caller must pace
- * itself instead of spinning. The pixels are read before this returns. */
-int gpu_present_frame(const uint32_t *pixels)
+ * itself instead of spinning. */
+static int present_draw(const uint32_t *pixels, int gamma)
 {
     static const float black[4] = {0, 0, 0, 1};
     D3D11_VIEWPORT vp;
@@ -206,18 +463,24 @@ int gpu_present_frame(const uint32_t *pixels)
     ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
     ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(s_ctx, s_ps, NULL, 0);
-    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_srv);
+    ID3D11DeviceContext_PSSetShader(s_ctx, gamma ? s_ps_gamma : s_ps, NULL, 0);
+    {
+        ID3D11ShaderResourceView *v[2] = {s_srv, s_lut_srv};
+        ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, gamma ? 2 : 1, v);
+    }
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
-    /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
-     * the caller keeps its own 16 ms sleep instead of spinning a core. */
-    return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK && s_vsync;
+    if (s_capture_pending && InterlockedExchange(&s_capture_pending, 0))
+        capture_back_buffer();
+    return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK;
 }
 
 void gpu_present_shutdown(void)
 {
     if (s_ps)    { ID3D11PixelShader_Release(s_ps);           s_ps = NULL; }
+    if (s_ps_gamma) { ID3D11PixelShader_Release(s_ps_gamma);  s_ps_gamma = NULL; }
+    if (s_lut_srv) { ID3D11ShaderResourceView_Release(s_lut_srv); s_lut_srv = NULL; }
+    if (s_lut)   { ID3D11Texture2D_Release(s_lut);            s_lut = NULL; }
     if (s_vs)    { ID3D11VertexShader_Release(s_vs);          s_vs = NULL; }
     if (s_samp)  { ID3D11SamplerState_Release(s_samp);        s_samp = NULL; }
     if (s_srv)   { ID3D11ShaderResourceView_Release(s_srv);   s_srv = NULL; }
