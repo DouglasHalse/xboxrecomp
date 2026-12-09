@@ -32,9 +32,6 @@ static volatile int  s_flips, s_frame_draws;
 /* The window's client area in pixels (see fb_present.c). */
 static volatile int s_client_w, s_client_h;
 
-/* No frame counter in this presenter; the port's setting is still accepted. */
-void xbox_FramebufferSetFpsOverlay(int on) { (void)on; }
-
 int xbox_FramebufferClientSize(int *w, int *h)
 {
     int cw = __atomic_load_n(&s_client_w, __ATOMIC_RELAXED);
@@ -324,6 +321,21 @@ void xbox_FramebufferSnapshot(const char *path)
     s_dump_quiet = 0;
 }
 
+/* Borderless fullscreen (SDL_WINDOW_FULLSCREEN_DESKTOP): F11 or Alt+Enter in
+ * the window, RECOMP_FULLSCREEN=1 at start, xbox_FramebufferSetFullscreen
+ * from any thread (applied by the window thread). From SSX3-recomp PR #29. */
+static volatile int s_fullscreen, s_fs_request = -1;
+
+static void fb_set_fullscreen(SDL_Window *win, int on)
+{
+    if (SDL_SetWindowFullscreen(win, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0) {
+        fprintf(stderr, "  [FBWIN] fullscreen toggle failed: %s\n", SDL_GetError());
+        return;
+    }
+    s_fullscreen = on;
+    fprintf(stderr, "  [FBWIN] fullscreen %s\n", on ? "on" : "off");
+}
+
 static void *fb_thread(void *unused)
 {
     SDL_Window *win;
@@ -356,11 +368,22 @@ static void *fb_thread(void *unused)
     s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
     fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
             s_fb_width, s_fb_height);
+    {
+        const char *fs = getenv("RECOMP_FULLSCREEN");
+        if (fs && *fs && *fs != '0')
+            fb_set_fullscreen(win, 1);
+    }
 
     while (s_fb_running) {
         SDL_Event e;
         int idx;
 
+        if (s_fs_request >= 0) {
+            int want = s_fs_request;
+            s_fs_request = -1;
+            if (want != s_fullscreen)
+                fb_set_fullscreen(win, want);
+        }
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) {
                 /* Window close, and SDL turns SIGINT/SIGTERM into this too.
@@ -370,6 +393,13 @@ static void *fb_thread(void *unused)
                 _exit(0);
             }
             xbox_InputSdlEvent(&e);           /* keys, mouse buttons, focus */
+            if (e.type == SDL_KEYDOWN && !e.key.repeat
+                && (e.key.keysym.sym == SDLK_F11
+                    || ((e.key.keysym.mod & KMOD_ALT) && (e.key.keysym.sym == SDLK_RETURN
+                                                          || e.key.keysym.sym == SDLK_KP_ENTER)))) {
+                fb_set_fullscreen(win, !s_fullscreen);
+                continue;
+            }
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
                 int vk = sdl_to_vk(e.key.keysym.sym);
                 /* RECOMP_KEY_TRACE: each key as it arrives, as in fb_present.c,
@@ -480,14 +510,14 @@ void xbox_FramebufferWindowStart(void)
 
     if (!getenv("RECOMP_FB_WINDOW"))
         return;
+    if (__sync_val_compare_and_swap(&s_fb_running, 0, 1) != 0)
+        return;
 #if defined(__ANDROID__)
     /* SDL video belongs to the thread SDLActivity started (the one running
      * SDL_main), and the game runs on its own thread there: the loop is run
      * by xbox_FramebufferWindowRunHere() instead of a thread of ours. */
     return;
 #else
-    if (__sync_val_compare_and_swap(&s_fb_running, 0, 1) != 0)
-        return;
     if (pthread_create(&th, NULL, fb_thread, NULL) == 0)
         pthread_detach(th);
     else
@@ -504,6 +534,13 @@ void xbox_FramebufferWindowRunHere(void)
     fb_thread(NULL);
 }
 #endif
+/* The menu overlay and FPS counter: Windows window only for now. */
+void xbox_FramebufferMenu(const char *text) { (void)text; }
+void xbox_FramebufferSetFpsOverlay(int on) { (void)on; }
+int  xbox_FramebufferFpsOverlayOn(void) { return 0; }
+void xbox_FramebufferSetFullscreen(int on) { s_fs_request = on != 0; }
+int  xbox_FramebufferIsFullscreen(void) { return s_fullscreen; }
+
 #endif /* !_WIN32 */
 
 /* No overlay in this presenter: the message goes to the log. */

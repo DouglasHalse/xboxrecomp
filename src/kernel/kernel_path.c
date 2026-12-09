@@ -821,10 +821,14 @@ static void fold_case(char *path, size_t keep)
             *end = '\0';
         len = strlen(comp);
 
-        parent_end = comp[-1];
-        comp[-1] = '\0';
-        d = opendir(comp == path + 1 ? "/" : path);
-        comp[-1] = parent_end;
+        if (comp == path) {
+            d = opendir(".");                 /* a relative path: the parent is cwd */
+        } else {
+            parent_end = comp[-1];
+            comp[-1] = '\0';
+            d = opendir(comp == path + 1 ? "/" : path);
+            comp[-1] = parent_end;
+        }
 
         /* `comp` is left alone until the directory has been read. Folding it
          * in place mid-scan would leave later comparisons matching the
@@ -854,7 +858,10 @@ static void fold_case(char *path, size_t keep)
         comp = end + 1;
     }
 }
-static void fix_path_case(char *path);
+static void fix_path_case(char *path)
+{
+    fold_case(path, 0);
+}
 
 /* For xbox_mods_lookup: the candidate's case fixed as for game files, then a file test. */
 static int posix_file_exists(char *path)
