@@ -286,11 +286,29 @@ static void win_settle_placeholders(void)
 /* RECOMP_EXT_VMA (guest_vmem): the guest range from the top of the
  * RAM mirrors to GUEST_VMEM_TOP, or 0 when the switch is off or the mirrors
  * already reach past it. Only when this is non-zero does the layout below
- * differ from the stock one. */
+ * differ from the stock one.
+ *
+ * POSIX takes it unconditionally: the fixed windows above the mirrors
+ * (contiguous, NV2A, MCPX, flash) have to be carved out of a reservation we
+ * own. Mapped outside one, a fixed-address window lands wherever the kernel
+ * put something else -- and layout_take_over() then unmaps and replaces it,
+ * which is how the host heap got clobbered and the port became unstable from
+ * one run to the next. RECOMP_EXT_VMA=0 restores the stock span. */
 static uint64_t ext_vma_span(uint64_t mirror_top)
 {
-    if (!getenv("RECOMP_EXT_VMA") || mirror_top >= GUEST_VMEM_TOP)
+    if (mirror_top >= GUEST_VMEM_TOP)
         return 0;
+#if defined(_WIN32)
+    if (!getenv("RECOMP_EXT_VMA"))
+        return 0;
+#else
+    {
+        const char *v = getenv("RECOMP_EXT_VMA");
+
+        if (v && v[0] == '0')
+            return 0;
+    }
+#endif
     return GUEST_VMEM_TOP - mirror_top;
 }
 
@@ -351,6 +369,17 @@ static void *layout_take_over(void *addr, size_t size)
     return NULL;
 #else
     void *p;
+
+    /* Only inside our own reservation. Outside it, the munmap below would
+     * destroy whatever the kernel put there -- the host heap included, which
+     * is exactly what made one run differ from the next. */
+    if (!g_span_base || !g_span_whole_window
+            || (uintptr_t)addr < (uintptr_t)g_span_base
+            || (uintptr_t)addr + size > (uintptr_t)g_span_base + g_span_size) {
+        fprintf(stderr, "  window %p +%#zx lies outside the guest span;"
+                        " left unmapped\n", addr, size);
+        return NULL;
+    }
     munmap(addr, size);
     p = mmap(addr, size, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
