@@ -1,466 +1,533 @@
 /**
- * Show the guest framebuffer in a window: the POSIX half of fb_present.c.
- *
- * fb_present.c is Win32 GDI and runs its window on a thread of its own. That
- * cannot work on macOS, where AppKit -- and so SDL's video and event pump --
- * only runs on the process main thread, and the guest would otherwise own
- * that thread for the whole run. So the shape is inverted here:
- *
- *   process main thread   SDL window, the one SDL event loop, the presents
- *   "guest-main" pthread  the boot sequence and the recompiled entry point
- *
- * A title opts in by handing its boot sequence to xbox_HostWindowMain()
- * from main(). With RECOMP_FB_WINDOW set (the same switch as the Win32
- * window) it opens the window, starts the guest on a pthread with at least
- * the main thread's stack and, on macOS, its QoS, and pumps events and
- * presents until the guest returns or the window is closed. Without it, or
- * with RECOMP_HEADLESS=1, no display, or SDL video failing, the guest runs
- * on the calling thread exactly as before.
- *
- * Frames come from the executor's flip (xbox_FramebufferWindowPresent, on
- * the executor's thread). The flip copies the finished surface into a free
- * slot of three and publishes it with an index swap under a mutex held for a
- * few instructions, so the executor never waits for the window and the
- * window never reads guest memory the rasteriser may be writing. The surface
- * format is the GDI window's: 640x480, bpp from pitch / 640, 2 = R5G6B5,
- * 4 = X8R8G8B8. Before the first flip the window reads the AvSetDisplayMode
- * surface directly, as the GDI window does, for a title that never flips.
- *
- * Closing the window ends the process: the window owns the main thread, and
- * lifted code cannot be stopped mid-flight. atexit handlers still run.
- *
- * Knobs: RECOMP_PRESENT_VSYNC=0 presents without waiting for the display;
- * RECOMP_WINDOW_SCALE=<n> sizes the window (default 2);
- * RECOMP_FULLSCREEN=1 starts in borderless desktop fullscreen.
+ * POSIX counterpart of fb_present.c: show the guest framebuffer in an SDL2
+ * window. Same contract (RECOMP_FB_WINDOW, flip-time copy, BMP dump, snap
+ * trigger, keyboard state), minus the D3D11 presenter.
  */
-#if !defined(_WIN32)
-
-#include <SDL.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdint.h>
+
+#if !defined(_WIN32)
+#define _GNU_SOURCE
+#include <SDL2/SDL.h>
+#include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+#include "video_player.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
+#include <stddef.h>
 #include <time.h>
-
-#include "video_player.h"
-#include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
-#include "xinput_xbox.h"
+void xbox_FramebufferApplyGamma(uint32_t *px, size_t n);   /* fb_gamma.c */
+#include <unistd.h>
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
-#define FB_W 640u
-#define FB_H 480u
+static volatile int  s_fb_running;
+static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
+static uint32_t     *s_rgb;
+static uint32_t     *s_present[2];
+static volatile int  s_present_idx = -1;
+static char          s_title[48] = "Xbox Recomp";
+static volatile int  s_flips, s_frame_draws;
 
-/* ── Handoff: three slots, one each for writer, reader and the ready frame ── */
+/* The window's client area in pixels (see fb_present.c). */
+static volatile int s_client_w, s_client_h;
 
-struct fb_slot {
-    uint8_t *px;
-    size_t   cap;
-    uint32_t bpp;
-};
-
-/* What the window takes from SDL, and gives back on every way out. */
-#define FBWIN_SDL_SUBSYSTEMS \
-    (SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER)
-
-static struct fb_slot  s_slot[3];
-static int             s_back = 0, s_ready = 1, s_front = 2;
-static uint64_t        s_ready_seq;          /* frames published */
-static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile int    s_running;            /* window up: flips copy */
-static Uint32          s_frame_event;        /* wakes the main loop */
-static volatile int    s_wake_pending;
-static volatile int    s_in_present;         /* executor inside Present */
-static volatile uint32_t s_fb_va, s_fb_pitch; /* AvSetDisplayMode surface */
-
-/* Counted at the flip, read once a second for the title bar. */
-static uint64_t s_flips;
-static uint32_t s_frame_draws;
-
-static uint64_t now_ms(void)
+int xbox_FramebufferClientSize(int *w, int *h)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+    int cw = __atomic_load_n(&s_client_w, __ATOMIC_RELAXED);
+    int ch = __atomic_load_n(&s_client_h, __ATOMIC_RELAXED);
+    if (cw <= 0 || ch <= 0)
+        return 0;
+    *w = cw; *h = ch;
+    return 1;
 }
 
 void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
 {
-    s_fb_va = fb_va;
+    const char *pin = getenv("RECOMP_FB_VA");
+
+    s_fb_va = pin ? (uint32_t)strtoul(pin, NULL, 0) : fb_va;
     if (pitch)
         s_fb_pitch = pitch;
 }
 
-/* ponytail: the SDL window shows the surface unscaled; 2x2 anti-aliased
- * surfaces (#162) come through at twice the height until it honours this. */
-void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
-
-/* The window is opened by xbox_HostWindowMain, on the main thread. */
-void xbox_FramebufferWindowStart(void) {}
-
-/* The back slot is filled: make it the ready one. An unshown ready frame is
- * overwritten (dropped), never waited for. */
-static void publish(uint32_t bpp)
+static void fb_convert_row(const uint8_t *row, uint32_t *dst, uint32_t bpp)
 {
-    s_slot[s_back].bpp = bpp;          /* only this thread touches s_back */
-    pthread_mutex_lock(&s_lock);
-    {
-        int t = s_ready;
-        s_ready = s_back;
-        s_back = t;
-        s_ready_seq++;
-    }
-    pthread_mutex_unlock(&s_lock);
+    uint32_t x;
 
-    /* Wake the main loop, once per batch of frames it has not looked at. */
-    if (!__atomic_exchange_n(&s_wake_pending, 1, __ATOMIC_ACQ_REL)) {
-        SDL_Event ev;
-        memset(&ev, 0, sizeof ev);
-        ev.type = s_frame_event;
-        /* Not queued (full, or filtered): clear the latch, or no frame
-         * would wake the loop again before its timeout. */
-        if (SDL_PushEvent(&ev) <= 0)
-            __atomic_store_n(&s_wake_pending, 0, __ATOMIC_RELEASE);
+    if (bpp == 4) {
+        memcpy(dst, row, (size_t)s_fb_width * 4);
+    } else if (bpp == 2) {
+        const uint16_t *p = (const uint16_t *)row;
+        for (x = 0; x < s_fb_width; x++) {
+            uint16_t v = p[x];
+            uint32_t r = (uint32_t)((v >> 11) & 0x1F) * 255u / 31u;
+            uint32_t g = (uint32_t)((v >>  5) & 0x3F) * 255u / 63u;
+            uint32_t b = (uint32_t)( v        & 0x1F) * 255u / 31u;
+            dst[x] = (r << 16) | (g << 8) | b;
+        }
+    } else {
+        memset(dst, 0, (size_t)s_fb_width * 4);
     }
 }
 
-static void present_copy(uint32_t fb_va, uint32_t pitch)
-{
-    struct fb_slot *s = &s_slot[s_back];
-    const uint8_t *src;
-    uint32_t bpp = pitch / FB_W, y;
-    size_t need;
+/* A GPU backend's own full-resolution frame (Vulkan, RECOMP_RES): shown
+ * instead of the guest surface while it keeps coming. */
+static pthread_mutex_t s_hi_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *s_hi;
+static uint32_t  s_hi_w, s_hi_h;
+static int       s_hi_new;
+static double    s_hi_at;
 
-    if (bpp != 2 && bpp != 4)
+static double now_ms(void);
+
+void xbox_FramebufferPublishImage(const uint32_t *px, uint32_t w, uint32_t h)
+{
+    if (!px || !w || !h)
         return;
-    need = (size_t)FB_W * FB_H * bpp;
-    if (s->cap < need) {
-        uint8_t *n = (uint8_t *)realloc(s->px, need);
-        if (!n)
-            return;
-        s->px = n;
-        s->cap = need;
+    pthread_mutex_lock(&s_hi_lock);
+    if (w != s_hi_w || h != s_hi_h) {
+        free(s_hi);
+        s_hi = (uint32_t *)malloc((size_t)w * h * 4);
+        s_hi_w = s_hi ? w : 0;
+        s_hi_h = s_hi ? h : 0;
     }
-    src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
-    for (y = 0; y < FB_H; y++)
-        memcpy(s->px + (size_t)y * FB_W * bpp, src + (size_t)y * pitch,
-               (size_t)FB_W * bpp);
-    publish(bpp);
+    if (s_hi) {
+        memcpy(s_hi, px, (size_t)w * h * 4);
+        s_hi_new = 1;
+        s_hi_at = now_ms();
+    }
+    pthread_mutex_unlock(&s_hi_lock);
 }
 
 /* Called by the pushbuffer executor when the title flips. */
+
 void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
 {
-    /* Dekker-style handshake with the close path: each side stores its own
-     * flag and then loads the other's, all seq_cst, so either the window sees
-     * this present in flight or this present sees the window closing. */
-    if (!__atomic_load_n(&s_running, __ATOMIC_SEQ_CST) || !fb_va || !pitch)
-        return;
-    __atomic_add_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&s_running, __ATOMIC_SEQ_CST))
-        present_copy(fb_va, pitch);
-    __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
-}
+    const uint8_t *src;
+    int next;
+    uint32_t bpp, y;
 
-/* Title bar: "<XBE title> | FPS: n | draws: n", as the GDI window shows it.
- * Written by the loader and the flip, read once a second by the main
- * thread; a torn read shows one stale value for a second. */
-static char s_title[128] = "Xbox Recomp";
+    if (!s_fb_running || !fb_va || !pitch)
+        return;
+    if (getenv("RECOMP_FB_VA"))
+        return;
+    next = (s_present_idx == 0) ? 1 : 0;
+    if (!s_present[next]) {
+        s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+        if (!s_present[next])
+            return;
+    }
+    bpp = pitch / s_fb_width;
+    src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
+    for (y = 0; y < s_fb_height; y++)
+        fb_convert_row(src + (size_t)y * pitch,
+                       s_present[next] + (size_t)y * s_fb_width, bpp);
+    __atomic_store_n(&s_present_idx, next, __ATOMIC_RELEASE);
+}
 
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
 {
-    char buf[sizeof s_title];
-    size_t o = 0;
     int i;
 
-    /* UTF-16 (the certificate's title) to UTF-8 for SDL. BMP only: a lone
-     * surrogate becomes '?'. */
-    for (i = 0; i < max_chars && name[i]; i++) {
-        uint32_t c = name[i];
-        if (c >= 0xD800 && c <= 0xDFFF)
-            c = '?';
-        if (c < 0x80) {
-            if (o + 1 >= sizeof buf) break;
-            buf[o++] = (char)c;
-        } else if (c < 0x800) {
-            if (o + 2 >= sizeof buf) break;
-            buf[o++] = (char)(0xC0 | (c >> 6));
-            buf[o++] = (char)(0x80 | (c & 0x3F));
-        } else {
-            if (o + 3 >= sizeof buf) break;
-            buf[o++] = (char)(0xE0 | (c >> 12));
-            buf[o++] = (char)(0x80 | ((c >> 6) & 0x3F));
-            buf[o++] = (char)(0x80 | (c & 0x3F));
-        }
-    }
-    if (o) {
-        buf[o] = 0;
-        memcpy(s_title, buf, o + 1);
-    }
+    for (i = 0; i < max_chars && i < 47 && name[i]; i++)
+        s_title[i] = (char)name[i];
+    if (i)
+        s_title[i] = 0;
 }
 
+static double now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* RECOMP_FRAME_STATS=1: [FRAMES] line once a second, as on Windows. */
 void xbox_FramebufferWindowFrameStats(uint32_t draws)
 {
-    __atomic_add_fetch(&s_flips, 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&s_frame_draws, draws, __ATOMIC_RELAXED);
-}
+    static int on = -1;
+    static double last, window, dt[2048];
+    static int n;
+    double t;
 
-/* ── The guest thread ─────────────────────────────────────────────────── */
-
-static int (*s_guest_main)(void);
-static volatile int s_guest_rc;
-static Uint32 s_guest_done_event;
-
-static void *guest_thread(void *arg)
-{
-    SDL_Event ev;
-
-    (void)arg;
-    s_guest_rc = s_guest_main();
-    memset(&ev, 0, sizeof ev);
-    ev.type = s_guest_done_event;
-    SDL_PushEvent(&ev);
-    return NULL;
-}
-
-static int start_guest(void)
-{
-    pthread_attr_t attr;
-    pthread_t th;
-    struct rlimit rl;
-    size_t stack = 64u << 20;
-    int rc;
-
-    /* At least the main thread's stack (8 MB by default), and generously
-     * more: lifted code recurses on the native stack. */
-    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
-            && rl.rlim_cur > stack)
-        stack = (size_t)rl.rlim_cur;
-
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, stack);
-#if defined(__APPLE__)
-    /* Same scheduling class as the thread it replaces, so moving the guest
-     * off the main thread does not move it to the efficiency cores. */
-    {
-        qos_class_t qos;
-        int rel;
-        if (pthread_get_qos_class_np(pthread_self(), &qos, &rel) == 0
-                && qos != QOS_CLASS_UNSPECIFIED)
-            pthread_attr_set_qos_class_np(&attr, qos, rel);
+    __atomic_fetch_add(&s_flips, 1, __ATOMIC_RELAXED);
+    s_frame_draws = (int)draws;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FRAME_STATS");
+        on = e && *e && *e != '0';
     }
-#endif
-    rc = pthread_create(&th, &attr, guest_thread, NULL);
-    pthread_attr_destroy(&attr);
-    if (rc != 0)
-        return 0;
-    pthread_detach(th);
-    return 1;
+    if (!on)
+        return;
+    t = now_ms();
+    if (last && n < (int)(sizeof dt / sizeof dt[0]))
+        dt[n++] = t - last;
+    last = t;
+    if (!window)
+        window = t;
+    if (t - window >= 1000.0 && n) {
+        double secs = (t - window) / 1000.0;
+        qsort(dt, (size_t)n, sizeof dt[0], cmp_double);
+        fprintf(stderr, "[FRAMES] n %d fps %.1f p50 %.1f p99 %.1f max %.1f ms draws %u\n",
+                n, n / secs, dt[n / 2],
+                dt[(n * 99) / 100 < n ? (n * 99) / 100 : n - 1], dt[n - 1], draws);
+        n = 0;
+        window = t;
+    }
 }
 
-/* ── The window, on the process main thread ───────────────────────────── */
+/* Keys are recorded in src/input's key table (keyboard.c) by
+ * xbox_InputSdlEvent, called for every event below. */
 
-static int env_on(const char *name)
-{
-    const char *e = getenv(name);
-    return e && *e && *e != '0';
-}
+/* The SDL window here shows the surface as the renderer published it. */
+void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 
+/* Upstream's macOS shape (window on the main thread, guest on a pthread) is
+ * not used by this window, which runs its own thread: the guest stays on
+ * the calling thread. */
 int xbox_HostWindowMain(int (*guest_main)(void))
+{
+    return guest_main();
+}
+
+/* SDL keycode -> Windows virtual-key code, for the keyboard pad stand-in. */
+static int sdl_to_vk(SDL_Keycode k)
+{
+    if (k >= 'a' && k <= 'z') return k - 'a' + 0x41;
+    if (k >= '0' && k <= '9') return k;
+    if (k >= SDLK_F1 && k <= SDLK_F12) return 0x70 + (k - SDLK_F1);
+    if (k >= SDLK_KP_1 && k <= SDLK_KP_9) return 0x61 + (k - SDLK_KP_1);
+    switch (k) {
+    case SDLK_KP_0: return 0x60;
+    case SDLK_RETURN: return 0x0D;   case SDLK_ESCAPE: return 0x1B;
+    case SDLK_SPACE: return 0x20;    case SDLK_TAB: return 0x09;
+    case SDLK_BACKSPACE: return 0x08;
+    case SDLK_LEFT: return 0x25;     case SDLK_UP: return 0x26;
+    case SDLK_RIGHT: return 0x27;    case SDLK_DOWN: return 0x28;
+    case SDLK_LSHIFT: case SDLK_RSHIFT: return 0x10;
+    case SDLK_LCTRL: case SDLK_RCTRL: return 0x11;
+    case SDLK_LALT: case SDLK_RALT: return 0x12;
+    case SDLK_COMMA: return 0xBC;    case SDLK_PERIOD: return 0xBE;
+    case SDLK_MINUS: return 0xBD;    case SDLK_EQUALS: return 0xBB;
+    case SDLK_DELETE: return 0x2E;   case SDLK_HOME: return 0x24;
+    case SDLK_END: return 0x23;      case SDLK_PAGEUP: return 0x21;
+    case SDLK_PAGEDOWN: return 0x22; case SDLK_INSERT: return 0x2D;
+    default: return 0;
+    }
+}
+
+static int s_dump_quiet;
+
+/* px: w*h pixels, 0xAARRGGBB, top row first. */
+static int write_bmp(const char *path, const uint32_t *px, uint32_t w, uint32_t h)
+{
+    FILE *f;
+    uint32_t row = ((w * 3u) + 3u) & ~3u;
+    uint32_t img = row * h, total = 54u + img, y, x;
+    uint8_t hdr[54], *line;
+
+    f = fopen(path, "wb");
+    if (!f)
+        return -1;
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    memcpy(hdr + 2, &total, 4);
+    hdr[10] = 54; hdr[14] = 40;
+    memcpy(hdr + 18, &w, 4);
+    memcpy(hdr + 22, &h, 4);
+    hdr[26] = 1; hdr[28] = 24;
+    memcpy(hdr + 34, &img, 4);
+    fwrite(hdr, 1, sizeof(hdr), f);
+    line = (uint8_t *)calloc(1, row);
+    for (y = 0; y < h; y++) {
+        const uint32_t *src = px + (size_t)(h - 1 - y) * w;
+        for (x = 0; x < w; x++) {
+            line[x * 3 + 0] = (uint8_t)(src[x] & 0xFF);
+            line[x * 3 + 1] = (uint8_t)((src[x] >> 8) & 0xFF);
+            line[x * 3 + 2] = (uint8_t)((src[x] >> 16) & 0xFF);
+        }
+        fwrite(line, 1, row, f);
+    }
+    free(line);
+    fclose(f);
+    return 0;
+}
+
+int xbox_FramebufferDumpBmp(const char *path)
+{
+    if (!s_rgb || !s_fb_va)
+        return -1;
+    if (write_bmp(path, s_rgb, s_fb_width, s_fb_height))
+        return -1;
+    if (!s_dump_quiet)
+        fprintf(stderr, "  [FBWIN] wrote %s (%ux%u from 0x%08X)\n",
+                path, s_fb_width, s_fb_height, s_fb_va);
+    return 0;
+}
+
+/* RECOMP_SNAP_TRIGGER=<file>: when it appears, dump the shown frame to the BMP
+ * path it contains and delete it. hi: the GPU backend's full-resolution frame
+ * when that is what the window shows (s_rgb is not updated then). */
+static void snap_trigger_poll(const uint32_t *hi, uint32_t hi_w, uint32_t hi_h)
+{
+    (void)hi; (void)hi_w; (void)hi_h;   /* the published frame (s_hi) is used */
+    static int checked;
+    static const char *trig;
+    FILE *f;
+    char path[1024];
+    size_t n;
+
+    if (!checked) {
+        checked = 1;
+        trig = getenv("RECOMP_SNAP_TRIGGER");
+    }
+    if (!trig || access(trig, F_OK) != 0)
+        return;
+    f = fopen(trig, "rb");
+    if (!f)
+        return;
+    n = fread(path, 1, sizeof path - 1, f);
+    fclose(f);
+    while (n && (path[n - 1] == '\n' || path[n - 1] == '\r' || path[n - 1] == ' '))
+        n--;
+    path[n] = 0;
+    unlink(trig);
+    if (!n)
+        return;
+    xbox_FramebufferSnapshot(path);
+}
+
+void xbox_FramebufferSnapshot(const char *path)
+{
+    /* The image the window shows: a renderer's published frame (Vulkan, at
+     * the internal resolution and in widescreen) when there is a current
+     * one, else the guest framebuffer, which that renderer leaves unused. */
+    pthread_mutex_lock(&s_hi_lock);
+    if (s_hi && now_ms() - s_hi_at < 250.0) {
+        write_bmp(path, s_hi, s_hi_w, s_hi_h);
+        pthread_mutex_unlock(&s_hi_lock);
+        return;
+    }
+    pthread_mutex_unlock(&s_hi_lock);
+    s_dump_quiet = 1;
+    xbox_FramebufferDumpBmp(path);
+    s_dump_quiet = 0;
+}
+
+/* Borderless fullscreen (SDL_WINDOW_FULLSCREEN_DESKTOP): F11 or Alt+Enter in
+ * the window, RECOMP_FULLSCREEN=1 at start, xbox_FramebufferSetFullscreen
+ * from any thread (applied by the window thread). From SSX3-recomp PR #29. */
+static volatile int s_fullscreen, s_fs_request = -1;
+
+static void fb_set_fullscreen(SDL_Window *win, int on)
+{
+    if (SDL_SetWindowFullscreen(win, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0) {
+        fprintf(stderr, "  [FBWIN] fullscreen toggle failed: %s\n", SDL_GetError());
+        return;
+    }
+    s_fullscreen = on;
+    fprintf(stderr, "  [FBWIN] fullscreen %s\n", on ? "on" : "off");
+}
+
+static void *fb_thread(void *unused)
 {
     SDL_Window *win;
     SDL_Renderer *ren;
-    SDL_Texture *tex = NULL;
-    uint32_t tex_bpp = 0;
-    uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
-    const char *e;
-    int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
+    SDL_Texture *tex, *hi_tex = NULL;
+    uint32_t *hi_rgb = NULL, hi_w = 0, hi_h = 0;
+    double t0 = 0;
+    int f0 = 0;
 
-    /* Ctrl-C and SIGTERM keep their default meaning; SDL would turn them
-     * into an SDL_QUIT that a headless run never reads. Set before the
-     * headless return: audio and input start SDL subsystems there too. */
-    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-    if (!env_on("RECOMP_FB_WINDOW") || env_on("RECOMP_HEADLESS"))
-        return guest_main();
-
-    e = getenv("RECOMP_PRESENT_VSYNC");
-    vsync = !e || env_on("RECOMP_PRESENT_VSYNC");
-    e = getenv("RECOMP_WINDOW_SCALE");
-    scale = e ? atoi(e) : 2;
-    if (scale < 1 || scale > 8)
-        scale = 2;
-
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
-    if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
-        fprintf(stderr, "  [FBWIN] SDL video unavailable (%s); running headless\n",
-                SDL_GetError());
-        return guest_main();
+    (void)unused;
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "  [FBWIN] SDL video init failed: %s\n", SDL_GetError());
+        s_fb_running = 0;
+        return NULL;
     }
-    /* Honor the same fullscreen environment setting as the Windows presenter. */
-    Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
-    if (env_on("RECOMP_FULLSCREEN"))
-        window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-
-    win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                           (int)FB_W * scale, (int)FB_H * scale,
-                           window_flags);
-    ren = win ? SDL_CreateRenderer(win, -1,
-                                   vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
-              : NULL;
-    if (!ren) {
-        fprintf(stderr, "  [FBWIN] SDL window/renderer failed (%s); running headless\n",
-                SDL_GetError());
-        if (win)
-            SDL_DestroyWindow(win);
-        SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
-        return guest_main();
+    win = SDL_CreateWindow("Xbox Recomp - Framebuffer",
+                           SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                           (int)s_fb_width, (int)s_fb_height,
+                           SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+    ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC) : NULL;
+    tex = ren ? SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                  SDL_TEXTUREACCESS_STREAMING,
+                                  (int)s_fb_width, (int)s_fb_height) : NULL;
+    if (!tex) {
+        fprintf(stderr, "  [FBWIN] window setup failed: %s\n", SDL_GetError());
+        s_fb_running = 0;
+        return NULL;
     }
-    SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
+    SDL_RenderSetLogicalSize(ren, (int)s_fb_width, (int)s_fb_height);
+    s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+    fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
+            s_fb_width, s_fb_height);
     {
-        SDL_RendererInfo ri;
-        if (SDL_GetRendererInfo(ren, &ri) == 0)
-            fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u, SDL %s renderer,"
-                    " vsync %s); guest runs on a pthread\n",
-                    FB_W, FB_H, ri.name, vsync ? "on" : "off");
+        const char *fs = getenv("RECOMP_FULLSCREEN");
+        if (fs && *fs && *fs != '0')
+            fb_set_fullscreen(win, 1);
     }
 
-    s_guest_done_event = SDL_RegisterEvents(2);
-    if (s_guest_done_event == (Uint32)-1) {
-        fprintf(stderr, "  [FBWIN] SDL_RegisterEvents failed; running headless\n");
-        SDL_DestroyRenderer(ren);
-        SDL_DestroyWindow(win);
-        SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
-        return guest_main();
-    }
-    s_frame_event = s_guest_done_event + 1;
-    s_guest_main = guest_main;
-    /* This thread pumps SDL events from here on, which also updates the
-     * game controllers; the input layer then only reads them. */
-    xbox_InputSetMainPump(1);
-    xbox_InputSdlInit();
-    s_running = 1;
-    if (!start_guest()) {
-        fprintf(stderr, "  [FBWIN] cannot start the guest thread; running headless\n");
-        s_running = 0;
-        xbox_InputSetMainPump(0);
-        SDL_DestroyRenderer(ren);
-        SDL_DestroyWindow(win);
-        SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
-        return guest_main();
-    }
+    while (s_fb_running) {
+        SDL_Event e;
+        int idx;
 
-    while (!quit && !guest_done) {
-        SDL_Event ev;
-        uint64_t seq, now;
-        const uint8_t *px = NULL;
-        uint32_t bpp = 0, pitch = 0;
-
-        /* Before the first flip, poll at the display rate: the window then
-         * reads the display surface itself. After, the flip's event wakes
-         * the loop. */
-        if (SDL_WaitEventTimeout(&ev, shown_seq ? 100 : 16)) {
-            do {
-                /* Keys for the pad stand-in, and the window events that
-                 * release them; it only reads the event. */
-                xbox_InputSdlEvent(&ev);
-                if (ev.type == SDL_QUIT)
-                    quit = 1;
-                else if (ev.type == s_guest_done_event)
-                    guest_done = 1;
-                else if (ev.type == s_frame_event)
-                    __atomic_store_n(&s_wake_pending, 0, __ATOMIC_RELEASE);
-                else if (ev.type == SDL_WINDOWEVENT
-                         && (ev.window.event == SDL_WINDOWEVENT_EXPOSED
-                             || ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED))
-                    dirty = 1;
-            } while (SDL_PollEvent(&ev));
+        if (s_fs_request >= 0) {
+            int want = s_fs_request;
+            s_fs_request = -1;
+            if (want != s_fullscreen)
+                fb_set_fullscreen(win, want);
         }
-
-        pthread_mutex_lock(&s_lock);
-        seq = s_ready_seq;
-        if (seq != shown_seq) {
-            int t = s_front;
-            s_front = s_ready;
-            s_ready = t;
-        }
-        pthread_mutex_unlock(&s_lock);
-
-        if (seq != shown_seq) {
-            shown_seq = seq;
-            px = s_slot[s_front].px;
-            bpp = s_slot[s_front].bpp;
-            pitch = FB_W * bpp;
-        } else if (!shown_seq && s_fb_va && s_fb_pitch) {
-            /* No flip yet: the display surface, as the GDI window reads it. */
-            bpp = s_fb_pitch / FB_W;
-            pitch = s_fb_pitch;
-            if (bpp == 2 || bpp == 4)
-                px = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
-        }
-        if (px) {
-            if (!tex || bpp != tex_bpp) {
-                if (tex)
-                    SDL_DestroyTexture(tex);
-                tex = SDL_CreateTexture(ren, bpp == 4 ? SDL_PIXELFORMAT_RGB888
-                                                      : SDL_PIXELFORMAT_RGB565,
-                                        SDL_TEXTUREACCESS_STREAMING,
-                                        (int)FB_W, (int)FB_H);
-                tex_bpp = bpp;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) {
+                /* Window close, and SDL turns SIGINT/SIGTERM into this too.
+                 * Closing only the window left the game running and the
+                 * next flip reopened it. */
+                fflush(NULL);
+                _exit(0);
             }
-            if (tex)
-                SDL_UpdateTexture(tex, NULL, px, (int)pitch);
-            dirty = 1;
+            xbox_InputSdlEvent(&e);           /* keys, mouse buttons, focus */
+            if (e.type == SDL_KEYDOWN && !e.key.repeat
+                && (e.key.keysym.sym == SDLK_F11
+                    || ((e.key.keysym.mod & KMOD_ALT) && (e.key.keysym.sym == SDLK_RETURN
+                                                          || e.key.keysym.sym == SDLK_KP_ENTER)))) {
+                fb_set_fullscreen(win, !s_fullscreen);
+                continue;
+            }
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
+                int vk = sdl_to_vk(e.key.keysym.sym);
+                /* RECOMP_KEY_TRACE: each key as it arrives, as in fb_present.c,
+                 * with SDL's name for it -- tells "never reached the window"
+                 * (a desktop shortcut or media key) from "arrived unmapped". */
+                {
+                    static int trace = -1, n;
+                    if (trace < 0)
+                        trace = getenv("RECOMP_KEY_TRACE") != NULL;
+                    if (trace && e.type == SDL_KEYDOWN && !e.key.repeat && n++ < 200) {
+                        fprintf(stderr, "  [KEY] down %s (sym 0x%X) vk=0x%02X\n",
+                                SDL_GetKeyName(e.key.keysym.sym), (unsigned)e.key.keysym.sym, vk);
+                        fflush(stderr);
+                    }
+                }
+            } else if (e.type == SDL_WINDOWEVENT &&
+                       e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                fprintf(stderr, "[FBWIN] focus lost\n");
+            } else if (e.type == SDL_WINDOWEVENT &&
+                       e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                fprintf(stderr, "[FBWIN] focus gained\n");
+            }
         }
-        if (dirty) {
-            dirty = 0;
-            SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-            SDL_RenderClear(ren);
-            if (tex)
-                SDL_RenderCopy(ren, tex, NULL, NULL);
-            SDL_RenderPresent(ren);
+        if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED)) {
+            int cw, ch;
+            SDL_GetWindowSize(win, &cw, &ch);
+            __atomic_store_n(&s_client_w, cw, __ATOMIC_RELAXED);
+            __atomic_store_n(&s_client_h, ch, __ATOMIC_RELAXED);
         }
-
-        now = now_ms();
-        if (now - t_title >= 1000) {
-            uint64_t f = __atomic_load_n(&s_flips, __ATOMIC_RELAXED);
-            char tb[192];
-            snprintf(tb, sizeof tb, "%s | FPS: %.1f | draws: %u", s_title,
-                     t_title ? (double)(f - flips_title) * 1000.0 / (double)(now - t_title)
-                             : 0.0,
-                     (unsigned)__atomic_load_n(&s_frame_draws, __ATOMIC_RELAXED));
-            SDL_SetWindowTitle(win, tb);
-            t_title = now;
-            flips_title = f;
+        pthread_mutex_lock(&s_hi_lock);
+        if (s_hi && now_ms() - s_hi_at < 250.0) {
+            int fresh = s_hi_new;
+            if (s_hi_w != hi_w || s_hi_h != hi_h) {
+                if (hi_tex) SDL_DestroyTexture(hi_tex);
+                free(hi_rgb);
+                hi_w = s_hi_w; hi_h = s_hi_h;
+                hi_rgb = (uint32_t *)malloc((size_t)hi_w * hi_h * 4);
+                hi_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                           SDL_TEXTUREACCESS_STREAMING, (int)hi_w, (int)hi_h);
+                SDL_RenderSetLogicalSize(ren, (int)hi_w, (int)hi_h);
+                fresh = 1;
+            }
+            if (fresh && hi_rgb)
+                memcpy(hi_rgb, s_hi, (size_t)hi_w * hi_h * 4);
+            s_hi_new = 0;
+            pthread_mutex_unlock(&s_hi_lock);
+            if (hi_tex && hi_rgb) {
+                if (fresh) {
+                    xbox_FramebufferApplyGamma(hi_rgb, (size_t)hi_w * hi_h);
+                    SDL_UpdateTexture(hi_tex, NULL, hi_rgb, (int)(hi_w * 4));
+                }
+                SDL_RenderClear(ren);
+                SDL_RenderCopy(ren, hi_tex, NULL, NULL);
+                SDL_RenderPresent(ren);
+                snap_trigger_poll(hi_rgb, hi_w, hi_h);
+                goto shown;
+            }
+        } else {
+            pthread_mutex_unlock(&s_hi_lock);
+            if (hi_tex) {
+                SDL_DestroyTexture(hi_tex);
+                hi_tex = NULL;
+                hi_w = hi_h = 0;
+                SDL_RenderSetLogicalSize(ren, (int)s_fb_width, (int)s_fb_height);
+            }
+        }
+        idx = __atomic_load_n(&s_present_idx, __ATOMIC_ACQUIRE);
+        if (idx >= 0 && s_present[idx])
+            memcpy(s_rgb, s_present[idx], (size_t)s_fb_width * s_fb_height * 4);
+        else if (s_fb_va && s_fb_pitch) {
+            const uint8_t *src = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+            uint32_t y;
+            for (y = 0; y < s_fb_height; y++)
+                fb_convert_row(src + (size_t)y * s_fb_pitch,
+                               s_rgb + (size_t)y * s_fb_width,
+                               s_fb_pitch / s_fb_width);
+        }
+        xbox_FramebufferApplyGamma(s_rgb, (size_t)s_fb_width * s_fb_height);
+        SDL_UpdateTexture(tex, NULL, s_rgb, (int)(s_fb_width * 4));
+        SDL_RenderClear(ren);
+        SDL_RenderCopy(ren, tex, NULL, NULL);
+        SDL_RenderPresent(ren);
+        snap_trigger_poll(NULL, 0, 0);
+shown:
+        {
+            double now = now_ms();
+            if (now - t0 >= 1000.0) {
+                int f = s_flips;
+                char tb[128];
+                snprintf(tb, sizeof tb, "%s | FPS: %.1f | draws: %d", s_title,
+                         t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0, s_frame_draws);
+                SDL_SetWindowTitle(win, tb);
+                t0 = now; f0 = f;
+            }
         }
     }
-
-    /* No present may be mid-publish (it pushes an SDL event) once SDL goes. */
-    __atomic_store_n(&s_running, 0, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&s_in_present, __ATOMIC_SEQ_CST))
-        sched_yield();
-    fprintf(stderr, "  [FBWIN] %s\n", quit ? "window closed" : "guest returned");
-    fflush(stdout);
-    fflush(stderr);
-
-    /* Window and renderer go first, on this thread as AppKit wants. SDL_Quit
-     * is only safe once nothing else uses SDL: the USB and guest threads read
-     * the game controllers, so with one open SDL stays up and exit()
-     * reclaims it. The main-pump flag stays set, so those threads do not
-     * start calling SDL_GameControllerUpdate while SDL goes down. */
-    if (tex)
-        SDL_DestroyTexture(tex);
+    if (hi_tex) SDL_DestroyTexture(hi_tex);
+    free(hi_rgb);
+    SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
-    if (!xbox_InputAnyOpen())
-        SDL_Quit();
-    else
-        SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
-    if (quit)
-        exit(0);
-    return s_guest_rc;
+    return NULL;
 }
 
+void xbox_FramebufferWindowStart(void)
+{
+    pthread_t th;
+
+    if (!getenv("RECOMP_FB_WINDOW"))
+        return;
+    if (__sync_val_compare_and_swap(&s_fb_running, 0, 1) != 0)
+        return;
+    if (pthread_create(&th, NULL, fb_thread, NULL) == 0)
+        pthread_detach(th);
+    else
+        s_fb_running = 0;
+}
+/* The menu overlay and FPS counter: Windows window only for now. */
+void xbox_FramebufferMenu(const char *text) { (void)text; }
+void xbox_FramebufferSetFpsOverlay(int on) { (void)on; }
+int  xbox_FramebufferFpsOverlayOn(void) { return 0; }
+void xbox_FramebufferSetFullscreen(int on) { s_fs_request = on != 0; }
+int  xbox_FramebufferIsFullscreen(void) { return s_fullscreen; }
+
 #endif /* !_WIN32 */
+
+/* No overlay in this presenter: the message goes to the log. */
+void xbox_FramebufferOsd(const char *text)
+{
+    fprintf(stderr, "  [FBWIN] %s\n", text ? text : "");
+}

@@ -68,4 +68,10 @@ unsigned xa2_underruns(void);
  * cannot see). */
 uint64_t xa2_samples_played(void);
 
+/* 2, or 6 with RECOMP_AUDIO_CHANNELS=6 (5.1 on XAudio2; 2 elsewhere). */
+int  xa2_channels(void);
+/* 5.1: centre, LFE, back left, back right for each front pair the mixdown
+ * produces (n groups of 4), taken again at submission. */
+void xa2_surround_push(const int16_t *s4, int n);
+
 #endif /* APU_XAUDIO2_H */

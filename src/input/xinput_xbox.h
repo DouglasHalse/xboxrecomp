@@ -93,6 +93,8 @@ void xbox_InputInit(void);
  * Port: 0-3 (Xbox controller ports)
  */
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
+/* While on, every pad reads at rest (a host menu has the input). */
+void xbox_InputSetBlocked(int on);
 
 /**
  * Set controller vibration.

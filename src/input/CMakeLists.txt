@@ -23,6 +23,9 @@ if(WIN32)
     # MSVC keeps the plain name. tests/input_xinput_imports checks the result.
     target_link_libraries(xbox_input PUBLIC platform
         $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>)
+elseif(EMSCRIPTEN)
+    # Browser: the page hands pads and keys over (xinput_device.c web_pad).
+    target_link_libraries(xbox_input PUBLIC platform)
 else()
     find_package(SDL2 REQUIRED)
     # The SDL window's key and focus events into that table.

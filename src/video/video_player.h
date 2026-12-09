@@ -63,10 +63,29 @@ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 /* Rows per displayed row: 2 for a 2x2 anti-aliased surface, else 1. */
 void xbox_FramebufferWindowSetAA(uint32_t sy);
 int  xbox_FramebufferDumpBmp(const char *path);
+/* What the window shows (a renderer's published frame, gamma and overlay
+ * included where the presenter allows): the snapshot trigger's capture,
+ * callable from any thread. With the Windows presenter the frame is copied
+ * at the next present and written on a thread of its own, as a PNG when the
+ * path ends in .png; otherwise (and on SDL / web) a BMP. */
+void xbox_FramebufferSnapshot(const char *path);
+/* A short message on screen for ~3 s (a setting changed with a key). */
+void xbox_FramebufferOsd(const char *text);
+/* A menu drawn over the frame: lines separated by '\n', the first is the
+ * title, one starting with '>' is highlighted; NULL or "" removes it. */
+void xbox_FramebufferMenu(const char *text);
+/* The FPS counter (F3) and borderless fullscreen (F11), from any thread. */
+void xbox_FramebufferSetFpsOverlay(int on);
+int  xbox_FramebufferFpsOverlayOn(void);
+void xbox_FramebufferSetFullscreen(int on);
+int  xbox_FramebufferIsFullscreen(void);
 /* Title bar: "<XBE title> | FPS: n | draws: n". The name is the certificate's
  * UTF-16 title (40 chars max); the stats come from each flip. */
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
 void xbox_FramebufferWindowFrameStats(uint32_t draws);
+/* The title's display gamma ramp (256 entries each), applied when presenting
+ * (fb_gamma.c). */
+void xbox_FramebufferSetGammaRamp(const uint8_t *r, const uint8_t *g, const uint8_t *b);
 
 #if !defined(_WIN32)
 /* POSIX hosts: the framebuffer window needs the process main thread (AppKit

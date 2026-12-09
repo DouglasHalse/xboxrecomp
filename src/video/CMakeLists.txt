@@ -3,6 +3,7 @@ add_library(xbox_video STATIC
     video_player.c
     video_pump.c
     fb_present.c
+    fb_gamma.c
 )
 target_include_directories(xbox_video PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -19,6 +20,9 @@ if(WIN32)
     target_sources(xbox_video PRIVATE gpu_present.c)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                           d3d11 dxgi dxguid d3dcompiler)
+elseif(EMSCRIPTEN)
+    # The browser page draws the frames (fb_present_web.c).
+    target_sources(xbox_video PRIVATE fb_present_web.c)
 else()
     # The framebuffer window on POSIX hosts: SDL2, on the process main thread
     # (fb_present_sdl.c), which then also pumps the events the game

@@ -7,6 +7,7 @@
  * that decides how the rest gets built.
  */
 #include "ohci.h"
+#include "kernel/guest_ptr.h"
 #include "../platform/mmio_decode.h"
 #include "../platform/mmio_decode_a64.h"
 #include "../platform/mmio_decode_x86_64.h"
@@ -538,20 +539,20 @@ static uint32_t rd32(uint32_t va)
     va = bus_resolve(va);
     if (!guest_ok(va, 4))
         return 0;
-    return *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va);
+    return *(uint32_t *)(XBOX_HOST(va));
 }
 static void wr32(uint32_t va, uint32_t v)
 {
     va = bus_resolve(va);
     if (!guest_ok(va, 4))
         return;
-    *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va) = v;
+    *(uint32_t *)(XBOX_HOST(va)) = v;
 }
 static uint8_t *guest_ptr(uint32_t va, uint32_t bytes)
 {
     va = bus_resolve(va);
     return guest_ok(va, bytes)
-         ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
+         ? XBOX_HOST(va) : NULL;
 }
 
 /* Transfer counts for RECOMP_USB_STATS: input reports served, control
@@ -915,8 +916,8 @@ static int ohci_isr_call(int index)
         return -1;                      /* nothing connected yet            */
 
     mem     = (uint8_t *)xbox_GetMemoryOffset();
-    routine = *(uint32_t *)(mem + kinterrupt + 0);
-    context = *(uint32_t *)(mem + kinterrupt + 4);
+    routine = *(uint32_t *)(XBOX_HOST(kinterrupt) + 0);
+    context = *(uint32_t *)(XBOX_HOST(kinterrupt) + 4);
     if (!routine)
         return -1;
 
@@ -1468,6 +1469,20 @@ static void ohci_write_split(void *dev, uint32_t off, uint64_t val, int size)
     ohci_write(dev, off, val, size);
 }
 #endif
+/* Host-independent access: the caller has already decoded the instruction.
+ * Returns 0 if xbox_va is not an OHCI register. */
+int xbox_OhciMmioAccess(uint32_t xbox_va, int is_write, uint64_t *val, int size)
+{
+    OhciController *hc = hc_for(xbox_va);
+
+    if (!hc)
+        return 0;
+    if (is_write)
+        ohci_write(hc, xbox_va - hc->base, *val, size);
+    else
+        *val = ohci_read(hc, xbox_va - hc->base, size);
+    return 1;
+}
 
 int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
 {

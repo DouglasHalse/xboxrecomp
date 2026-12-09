@@ -336,7 +336,7 @@ static BOOL translate_obj_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
     return xbox_translate_path(xbox_path, win_path, buf_size);
 }
 
-NTSTATUS __stdcall xbox_NtCreateFile(
+static NTSTATUS __stdcall nt_create_file(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess,
@@ -1262,7 +1262,7 @@ static int posix_obj_path(PXBOX_OBJECT_ATTRIBUTES oa, char* host_path, size_t n)
     return xbox_translate_path(xbox_path, host_path, (DWORD)n) ? 1 : 0;
 }
 
-NTSTATUS __stdcall xbox_NtCreateFile(
+static NTSTATUS __stdcall nt_create_file(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess,
@@ -1371,6 +1371,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
             }
         }
         XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile FAILED: %s (errno=%d)", host_path, e);
+        fprintf(stderr, "  [FILE] host open '%s' failed: %s\n", host_path, strerror(e));
         if (IoStatusBlock) {
             IoStatusBlock->Status = st;
             IoStatusBlock->Information = 0;
@@ -2012,4 +2013,29 @@ NTSTATUS __stdcall xbox_NtQuerySymbolicLinkObject(
     if (ReturnedLength)
         *ReturnedLength = (ULONG)strlen(target);
     return STATUS_SUCCESS;
+}
+
+/* A title's file opens, for the game's own logging (save/load journal):
+ * the Xbox path, whether it was opened for writing, and the result. Set by
+ * the game; NULL = none. */
+void (*volatile xbox_file_hook)(const char *xbox_path, int write, NTSTATUS status);
+
+NTSTATUS __stdcall xbox_NtCreateFile(
+    PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
+    PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
+    PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess,
+    ULONG CreateDisposition, ULONG CreateOptions)
+{
+    NTSTATUS st = nt_create_file(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+                                 AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+                                 CreateOptions);
+    void (*hook)(const char *, int, NTSTATUS) = xbox_file_hook;
+    if (hook && ObjectAttributes && !(CreateOptions & XBOX_FILE_DIRECTORY_FILE)) {
+        const char *path = get_xbox_path(ObjectAttributes);
+        /* GENERIC_WRITE, FILE_WRITE_DATA, FILE_APPEND_DATA */
+        int write = (DesiredAccess & (0x40000000u | 0x2u | 0x4u)) != 0;
+        if (path)
+            hook(path, write, st);
+    }
+    return st;
 }

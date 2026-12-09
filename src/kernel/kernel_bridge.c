@@ -2826,6 +2826,225 @@ static int kernel_call_isr(uint32_t vector)
 #define NV2A_PCRTC_INTR_EN_0   0x00600140u
 #define NV2A_VECTOR            3u
 
+/* NV097 NO_OPERATION with a non-zero parameter: a software method.
+ *
+ * On hardware (and in xemu) PGRAPH traps it: TRAPPED_ADDR/_DATA say which
+ * method and parameter, NSOURCE says "notification", PGRAPH_INTR raises
+ * ERROR, and the pushbuffer stalls until the ISR has looked. Xbox D3D builds
+ * its blocking fence wait on this: BlockOnTime (SSX 3 guest 0x00234BE0)
+ * patches NO_OPERATION(5) into the pushbuffer at the time it waits for and
+ * sleeps on an event, which the PGRAPH handler (0x0023BA20 -> 0x0023B7B0)
+ * sets when the trapped method is 0x100. Ignored, a title whose GPU runs
+ * asynchronously waits forever the first time it is ahead of the GPU.
+ *
+ * The executor thread posts the request and waits; the timer thread, which
+ * can run guest code, fills the registers, calls the ISR and clears them
+ * again -- the ISR acknowledges by writing the bits back, which against plain
+ * memory would leave them set. */
+static volatile LONG g_nv2a_swm_pending;   /* 1 posted, 2 raised */
+/* Wakes the timer thread at once: D3D emits a few dozen software-method NOPs
+ * a second, and waiting out the 10 ms tick for each kept the executor waiting
+ * the whole time. */
+static HANDLE g_nv2a_swm_event;
+/* Set when a posted method has been taken (pending back to 0), so the
+ * executor resumes at once rather than on its next 1 ms poll: D3D posts ~200
+ * a second in a race, and the polls cost the executor a fifth of its time. */
+static HANDLE g_nv2a_swm_done_event;
+static uint32_t g_nv2a_swm_addr, g_nv2a_swm_data;
+static volatile LONG64 g_nv2a_swm_raised_ms;
+/* Wake-chain counters for xbox_Nv2aSwmDiag: idle wakes posted / skipped
+ * because one was in flight, traps raised, ISR claimed / declined / absent,
+ * traps taken down by the title's handler wrapper. */
+static volatile LONG g_swm_idle_posted, g_swm_idle_busy, g_swm_raised,
+                     g_swm_claimed, g_swm_declined, g_swm_noisr, g_swm_handled;
+
+static void swm_clear_regs(void);
+
+/* For nv2a_intr_thread: D3D's PGRAPH handler acknowledges by writing back the
+ * value it read, which plain memory cannot tell from no write at all, and its
+ * DPC re-reads PMC_INTR_0 and runs the handler again for as long as bit 12 is
+ * set. So the trap is a pulse: cleared 2 ms after it is raised, by which time
+ * the DPC (run straight after the ISR on the timer thread) has seen it. */
+void xbox_Nv2aSwmPulse(void)
+{
+    /* Backstop only. A short pulse is not enough: every DPC pass inside the
+     * window re-handles the same trap (SSX 3: one flip became thousands).
+     * A title that needs this exact wraps its PGRAPH handler and calls
+     * xbox_Nv2aSwmHandled -- see ssx3_overrides.c. */
+    if (InterlockedCompareExchange(&g_nv2a_swm_pending, 2, 2) == 2
+        && (LONG64)GetTickCount64() - g_nv2a_swm_raised_ms >= 50)
+        swm_clear_regs();
+}
+
+/* Called by a title's wrapper right after its PGRAPH interrupt handler has
+ * run: the trap has been seen once, so it is taken down now. */
+void xbox_Nv2aSwmHandled(void)
+{
+    InterlockedIncrement(&g_swm_handled);
+    if (InterlockedCompareExchange(&g_nv2a_swm_pending, 2, 2) == 2)
+        swm_clear_regs();
+}
+
+/* One line on the software-method wake chain, for a title's hang report. */
+void xbox_Nv2aSwmDiag(char *buf, size_t n)
+{
+    extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+    snprintf(buf, n, "swm pending %ld (raised %lld ms ago) isr %s | idle wakes %ld posted %ld busy"
+             " | raised %ld claimed %ld declined %ld no-isr %ld handled %ld"
+             " | PMC %08X PGRAPH_INTR %08X NSOURCE %08X TRAPPED %08X/%08X",
+             (long)g_nv2a_swm_pending,
+             g_nv2a_swm_raised_ms ? (long long)GetTickCount64() - g_nv2a_swm_raised_ms : -1LL,
+             xbox_GetConnectedInterrupt(3u) ? "connected" : "none",
+             (long)g_swm_idle_posted, (long)g_swm_idle_busy, (long)g_swm_raised,
+             (long)g_swm_claimed, (long)g_swm_declined, (long)g_swm_noisr, (long)g_swm_handled,
+             BRIDGE_MEM32(0xFD000000u + NV2A_PMC_INTR_0),
+             BRIDGE_MEM32(0xFD000000u + 0x00400100u), BRIDGE_MEM32(0xFD000000u + 0x00400108u),
+             BRIDGE_MEM32(0xFD000000u + 0x00400704u), BRIDGE_MEM32(0xFD000000u + 0x00400708u));
+}
+
+void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t method, uint32_t param)
+{
+    static int async = -1;
+    DWORD t0 = GetTickCount();
+    /* Only with the asynchronous executor (RECOMP_NV2A_ACK_THREAD): in the
+     * default lock-step mode the fence mirror answers D3D's waits before it
+     * ever patches a NOP in, and stalling the executor for a timer tick per
+     * NOP there only costs frames. ponytail: the async mode still sees NOP
+     * parameters that look like unwritten pushbuffer -- not usable yet. */
+    if (async < 0)
+        {
+            const char *e = getenv("RECOMP_NV2A_ACK_THREAD");
+            async = e && *e && *e != '0';
+        }
+    if (!async)
+        return;
+    g_nv2a_swm_addr = ((subch & 7u) << 16) | (method & 0x1FFCu);
+    g_nv2a_swm_data = param;
+    InterlockedExchange(&g_nv2a_swm_pending, 1);
+    if (g_nv2a_swm_event)
+        SetEvent(g_nv2a_swm_event);
+        xbox_HostTimerWake();
+    /* The pushbuffer stalls until the ISR has run, as on hardware. Bounded,
+     * so a title with no ISR connected costs a moment, not the process. */
+    while (g_nv2a_swm_pending && GetTickCount() - t0 < 500) {
+        if (g_nv2a_swm_done_event)
+            WaitForSingleObject(g_nv2a_swm_done_event, 1);
+        else
+            Sleep(1);
+    }
+    {
+        /* Rate and cost, once a second (RECOMP_SWM_STATS). */
+        static int stats = -1;
+        static unsigned cnt, slow;
+        static DWORD win, wait_ms;
+        DWORD dt = GetTickCount() - t0;
+        if (stats < 0)
+            stats = getenv("RECOMP_SWM_STATS") != NULL;
+        if (stats) {
+            cnt++; wait_ms += dt; if (dt >= 400) slow++;
+            if (GetTickCount() - win >= 1000) {
+                fprintf(stderr, "  [SWM] %u/s, %lu ms waited, %u timeouts, last %u(%u)\n",
+                        cnt, (unsigned long)wait_ms, slow, method, param);
+                cnt = slow = 0; wait_ms = 0; win = GetTickCount();
+            }
+        }
+    }
+    if (InterlockedExchange(&g_nv2a_swm_pending, 0)) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "  [NV2A] software method 0x%04X(%u): no ISR took it\n",
+                    method, param);
+    }
+}
+
+/* The executor's idle wake (xbox_memory_layout.c): a NO_OPERATION(5) for
+ * D3D's blocking fence wait, posted without waiting for it to be taken, and
+ * only once the title has connected its GPU interrupt -- during boot there is
+ * nothing to wake, and posting then only kept the timer thread busy. */
+void xbox_Nv2aIdleWake(void)
+{
+    extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+    if (!xbox_GetConnectedInterrupt(3u))           /* NV2A_VECTOR */
+        return;
+    if (InterlockedCompareExchange(&g_nv2a_swm_pending, 1, 0) != 0) {
+        InterlockedIncrement(&g_swm_idle_busy);
+        return;                                     /* one already in flight */
+    }
+    InterlockedIncrement(&g_swm_idle_posted);
+    g_nv2a_swm_addr = 0x0100u;
+    g_nv2a_swm_data = 5u;
+    if (g_nv2a_swm_event)
+        SetEvent(g_nv2a_swm_event);
+        xbox_HostTimerWake();
+}
+
+#define NV2A_PGRAPH_INTR         0x00400100u
+#define NV2A_PGRAPH_NSOURCE      0x00400108u
+#define NV2A_PGRAPH_TRAPPED_ADDR 0x00400704u
+#define NV2A_PGRAPH_TRAPPED_DATA 0x00400708u
+#define NV2A_PGRAPH_INTR_ERROR   0x00100000u
+#define NV2A_PMC_INTR_PGRAPH     0x00001000u
+
+static void kernel_swm_tick(void)
+{
+    static unsigned n;
+    int claimed;
+
+    if (InterlockedCompareExchange(&g_nv2a_swm_pending, 1, 1) != 1)
+        return;
+    BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_TRAPPED_ADDR) = g_nv2a_swm_addr;
+    BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_TRAPPED_DATA) = g_nv2a_swm_data;
+    BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_NSOURCE)      = 1;   /* NOTIFICATION */
+    BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_INTR)        |= NV2A_PGRAPH_INTR_ERROR;
+    BRIDGE_MEM32(0xFD000000u + NV2A_PMC_INTR_0)     |= NV2A_PMC_INTR_PGRAPH;
+    g_nv2a_swm_raised_ms = (LONG64)GetTickCount64();
+    InterlockedExchange(&g_nv2a_swm_pending, 2);
+    claimed = kernel_call_isr(NV2A_VECTOR);
+    InterlockedIncrement(&g_swm_raised);
+    InterlockedIncrement(claimed > 0 ? &g_swm_claimed
+                         : claimed == 0 ? &g_swm_declined : &g_swm_noisr);
+    {
+        static int stats = -1;
+        static unsigned cnt, five;
+        static DWORD win;
+        if (stats < 0)
+            stats = getenv("RECOMP_SWM_STATS") != NULL;
+        if (stats) {
+            cnt++;
+            if (g_nv2a_swm_data == 5) five++;
+            if (GetTickCount() - win >= 1000) {
+                fprintf(stderr, "  [SWM-TICK] %u delivered/s, %u of them NOP(5)\n", cnt, five);
+                cnt = five = 0;
+                win = GetTickCount();
+            }
+        }
+    }
+    if (n++ < 3)
+        fprintf(stderr, "  [NV2A] software method 0x%04X(%u) -> ISR %s\n",
+                g_nv2a_swm_addr & 0x1FFCu, g_nv2a_swm_data,
+                claimed < 0 ? "not callable" : claimed ? "claimed it" : "declined it");
+    /* D3D's ISR only queues its DPC (0x0023BC60), which reads the trap
+     * registers; they are cleared by the pulse above, or after the drain. */
+}
+
+static void swm_clear_regs(void)
+{
+    BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_INTR)    = 0;
+    BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_NSOURCE) = 0;
+    BRIDGE_MEM32(0xFD000000u + NV2A_PMC_INTR_0) &= ~NV2A_PMC_INTR_PGRAPH;
+}
+
+static void kernel_swm_done(void)
+{
+    if (InterlockedCompareExchange(&g_nv2a_swm_pending, 2, 2) != 2)
+        return;
+    swm_clear_regs();
+    InterlockedExchange(&g_nv2a_swm_pending, 0);
+    if (g_nv2a_swm_done_event)
+        SetEvent(g_nv2a_swm_done_event);
+}
+
+
 /* Milliseconds on the performance counter, for the vblank schedule, the
  * kernel timers and the vblank ack wait. GetTickCount64 is not good enough
  * for those under Wine: it reads a tick the wineserver advances in steps of
@@ -3651,6 +3870,18 @@ static long long kernel_timer_clock_ms(void)
 
 /* Fire every kernel timer due at now_ms. Returns how many fired;
  * *next_due_ms is the earliest still armed, -1 when none. */
+static volatile double g_timer_last_fire_ms, g_timer_last_fire_late;
+
+/* For a title's timing probes: when the last kernel timer fired (the
+ * performance-counter clock), how late that was against its due time, and
+ * the clock itself. */
+double xbox_TimerLastFire(double *late_ms, double *now_ms)
+{
+    if (late_ms) *late_ms = g_timer_last_fire_late;
+    if (now_ms) *now_ms = (double)kernel_clock_ms();
+    return g_timer_last_fire_ms;
+}
+
 static int kernel_fire_timers(long long now, long long *next_due_ms)
 {
     int i, fired = 0;
@@ -3667,6 +3898,8 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
             LeaveCriticalSection(&g_timer_lock);
             continue;
         }
+        g_timer_last_fire_ms = (double)kernel_clock_ms();      /* xbox_TimerLastFire */
+        g_timer_last_fire_late = g_timer_last_fire_ms - (double)g_timers[i].due_ms;
         fired_va = g_timers[i].timer_va;
         dpc = g_timers[i].dpc_va;
         if (g_timers[i].period_ms > 0) {
@@ -3731,7 +3964,9 @@ static void kernel_timer_loop_ns(void)
          * drains at a raise runs now rather than at the next edge. */
         xbox_HostTimerSleepNs(wait);
         kernel_vblank_tick_ns(xbox_HostNowNs(), &vbl_next);
+        kernel_swm_tick();                /* NOP(n) software methods from the executor */
         busy = kernel_drain_dpcs(&ran);   /* deferred work, before due timers */
+        kernel_swm_done();
         now_ms = kernel_timer_clock_ms();
         kernel_fire_timers(now_ms, &timer_due);
         if (g_dpc_head != g_dpc_tail)     /* a timer DPC queued on a busy gate */
@@ -3785,6 +4020,10 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         g_fs_base = tib;
     }
 
+    if (!g_nv2a_swm_event)
+        g_nv2a_swm_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_nv2a_swm_done_event)
+        g_nv2a_swm_done_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (!kernel_timer_paced()) {
         /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
          * vblank tick when RECOMP_VBLANK asks for it, DPCs before due
@@ -3793,9 +4032,11 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
             long long timer_due;
             int ran;
 
-            Sleep(10);
+            WaitForSingleObject(g_nv2a_swm_event, 10);   /* or a software method */
             kernel_vblank_tick();  /* the GPU's frame clock */
+            kernel_swm_tick();
             kernel_drain_dpcs(&ran);
+            kernel_swm_done();
             kernel_fire_timers(kernel_timer_clock_ms(), &timer_due);
         }
     }
@@ -11284,4 +11525,50 @@ void xbox_kernel_bridge_init(void)
     fprintf(stderr, "  Synthetic VA range: 0x%08X-0x%08X\n",
             KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
 
+}
+
+/* ---- for the SSX 3 port ---------------------------------------------------
+ * Its fence-wait rescue (a lost wake-up, set from a host thread), the
+ * RECOMP_IO_LOG switch the NV2A executor shares, and the guest-CPU queries
+ * its thread dump prints. Upstream's scheduler (kernel_guest_cpu.c) replaces
+ * the port's old one; its non-preemptible sections and loop yield remain as
+ * names. */
+int xbox_KeSetEventFromHost(uint32_t guest_va)
+{
+    int type;
+    HANDLE h = ke_guest_event_prepare(guest_va, &type);
+    if (h) {
+        BRIDGE_MEM32(guest_va + 4) = 1;
+        return SetEvent(h) != 0;
+    }
+    h = ke_shadow_lookup(guest_va);
+    return h ? SetEvent(h) != 0 : 0;
+}
+
+int xbox_io_log(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("RECOMP_IO_LOG") != NULL;
+    return on;
+}
+
+void xbox_GuestCpuInfo(unsigned long *tid, unsigned long *held_ms, long *waiters)
+{
+    if (tid) *tid = xbox_GuestCpuOwner();
+    if (held_ms) *held_ms = 0;
+    if (waiters) *waiters = xbox_GuestCpuWaiting();
+}
+
+void xbox_NoPreemptEnter(void) {}
+void xbox_NoPreemptLeave(void) {}
+
+void recomp_loop_yield(void)
+{
+    if (xbox_GuestCpuOn() && xbox_GuestCpuRelease(0, 0)) {
+        SwitchToThread();
+        xbox_GuestCpuAcquire();
+    } else {
+        SwitchToThread();
+    }
 }

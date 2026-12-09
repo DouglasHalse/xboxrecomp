@@ -16,6 +16,39 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include "kernel_mods.h"
+
+/* Asset mods (kernel_mods.h): RECOMP_MODS_DIR, default "mods" in the working
+ * directory. Read when the paths are set up; game-folder opens look there first. */
+static void mods_setup(void)
+{
+    const char *d = getenv("RECOMP_MODS_DIR");
+    int n = xbox_mods_init(d && *d ? d : "mods");
+    for (int i = 0; i < n; i++)
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "asset mod %d of %d: %s", i + 1, n, xbox_mods_name(i));
+}
+
+/* Logs a replaced file the first time only: the streamer reopens archives. */
+static void mods_log_hit(const char *rel, int mod)
+{
+    static uint32_t seen[1024];
+    uint32_t h = 2166136261u;
+    for (const char *s = rel; *s; s++)
+        h = (h ^ (uint32_t)tolower((unsigned char)*s)) * 16777619u;
+    h |= 1;                                     /* 0 marks an empty slot */
+    for (uint32_t i = 0; i < 1024; i++) {
+        uint32_t *slot = &seen[(h + i) & 1023];
+        if (*slot == h)
+            return;
+        if (!*slot) {
+            *slot = h;
+            break;
+        }
+    }
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "asset mod %s replaces %s", xbox_mods_name(mod - 1), rel);
+}
 #include <stdlib.h>
 
 /* A project may set this to watch every guest path the kernel translates (for
@@ -421,6 +454,8 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     WCHAR save_base[MAX_PATH];
 
+    mods_setup();
+
     /* The fallbacks used to name Burnout 3 specifically, so any other title
      * that passed NULL silently pointed its game dir and its saves at another
      * game's folders. Generic now -- a caller that wants a title-specific
@@ -579,6 +614,16 @@ static void xbox_remember_host_path(const wchar_t *p)
 
 
 
+/* For xbox_mods_lookup: Windows paths are case-insensitive already. */
+static int win_file_exists(char *path)
+{
+    WCHAR w[MAX_PATH];
+    DWORD a;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, w, MAX_PATH);
+    a = GetFileAttributesW(w);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
 {
     const char*  remainder = NULL;
@@ -630,6 +675,22 @@ translate:
 
         for (WCHAR* p = remainder_wide; *p; p++) {
             if (*p == L'/') *p = L'\\';
+        }
+
+        if (!sub_dir && base_dir == s_game_dir) {   /* a game file: an asset mod may replace it */
+            char rel[MAX_PATH], mod_path[MAX_PATH];
+            int mod;
+            snprintf(rel, sizeof(rel), "%s", remainder);
+            for (char* p = rel; *p; p++)
+                if (*p == '\\') *p = '/';
+            if ((mod = xbox_mods_lookup(rel, mod_path, sizeof(mod_path), win_file_exists)) != 0) {
+                mods_log_hit(rel, mod);
+                MultiByteToWideChar(CP_UTF8, 0, mod_path, -1, host_path_buf, buf_size);
+                for (WCHAR* p = host_path_buf; *p; p++)
+                    if (*p == L'/') *p = L'\\';
+                xbox_remember_host_path(host_path_buf);
+                return TRUE;
+            }
         }
 
         if (sub_dir) {
@@ -777,8 +838,19 @@ static void fold_case(char *path, size_t keep)
         comp = end + 1;
     }
 }
+static void fix_path_case(char *path);
+
+/* For xbox_mods_lookup: the candidate's case fixed as for game files, then a file test. */
+static int posix_file_exists(char *path)
+{
+    struct stat st;
+    fix_path_case(path);
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
+    mods_setup();
     if (game_dir) {
         snprintf(s_game_dir, sizeof(s_game_dir), "%s", game_dir);
     } else {
@@ -944,6 +1016,16 @@ translate:
         /* Xbox paths use backslashes -> POSIX slashes. */
         for (char* p = remainder_posix; *p; p++)
             if (*p == '\\') *p = '/';
+
+        if (!sub_dir && base_dir == s_game_dir) {   /* a game file: an asset mod may replace it */
+            char mod_path[MAX_PATH];
+            int mod = xbox_mods_lookup(remainder_posix, mod_path, sizeof(mod_path), posix_file_exists);
+            if (mod) {
+                mods_log_hit(remainder_posix, mod);
+                snprintf(host_path_buf, buf_size, "%s", mod_path);
+                return TRUE;
+            }
+        }
 
         if (sub_dir) {
             snprintf(host_path_buf, buf_size, "%s%s/%s",
