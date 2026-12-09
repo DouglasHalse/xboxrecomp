@@ -26,6 +26,27 @@
 #include <setjmp.h>
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
+#include <sys/mman.h>   /* layout_take_over, before its first use */
+
+/* TEMP DIAG: a trace file, so a hang inside init can be placed. */
+static void lay_trace(const char *what)
+{
+#if !defined(_WIN32)
+    static FILE *t;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        t = fopen("/sdcard/Android/data/com.douglashalse.ssx3/files/ssx3/layout.trace", "w");
+    }
+    if (!t)
+        return;
+    fprintf(t, "%s\n", what);
+    fflush(t);
+#else
+    (void)what;
+#endif
+}
+
 #endif
 
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
@@ -307,7 +328,34 @@ static void *layout_commit_at(void *addr, size_t size)
     }
 #endif
     span_release_for(addr, size);
-    return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    lay_trace("commit: after span_release_for");
+    {
+        void *p = VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        lay_trace(p ? "commit: VirtualAlloc ok" : "commit: VirtualAlloc refused");
+        return p;
+    }
+}
+
+/* POSIX: take a guest window over when the commit above is refused.
+ *
+ * The window reservation leaves PROT_NONE placeholders, MAP_FIXED_NOREPLACE
+ * will not put a mapping on top of one, and every window left unmapped faults
+ * the guest on its first access -- the kernel PE header page (0x8001003C), the
+ * NV2A aperture (0xFD001804), the contiguous window (0x80000000). The guest
+ * wants zeroed RAM there, so give it exactly that. */
+static void *layout_take_over(void *addr, size_t size)
+{
+#if defined(_WIN32)
+    (void)addr;
+    (void)size;
+    return NULL;
+#else
+    void *p;
+    munmap(addr, size);
+    p = mmap(addr, size, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#endif
 }
 
 #if defined(_WIN32)
@@ -2796,6 +2844,72 @@ volatile uint64_t g_icall_count = 0;
 
 static void xbox_heap_reset_base(void);
 
+/* TEMP DIAG: which of the guest windows are mapped, and how. Written to a file
+ * because the toolkit's stderr during layout init never reaches logcat. */
+static FILE *lay_file(void)
+{
+    static FILE *f;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        f = fopen("/sdcard/Android/data/com.douglashalse.ssx3/files/ssx3/layout.log", "w");
+        if (!f)
+            f = fopen("layout.log", "w");
+    }
+    return f;
+}
+
+
+static void lay_report(void)
+{
+#if !defined(_WIN32)
+    struct { const void *mapped; const char *name; uint64_t base, size; } w[] = {
+        { g_memory_base,   "RAM     ", XBOX_BASE_ADDRESS, (uint64_t)g_memory_size },
+        { g_contig_memory, "contig  ", XBOX_CONTIG_BASE,  XBOX_CONTIG_SIZE },
+        { g_nv2a_memory,   "nv2a    ", XBOX_NV2A_BASE,    XBOX_NV2A_SIZE },
+        { g_mcpx_memory,   "mcpx    ", XBOX_MCPX_BASE,    XBOX_MCPX_SIZE },
+        { g_flash_memory,  "flash   ", XBOX_FLASH_BASE,   XBOX_FLASH_SIZE },
+    };
+    FILE *m, *out = lay_file();
+    char line[512];
+    size_t i;
+    if (!out)
+        return;
+    m = fopen("/proc/self/maps", "r");
+    fprintf(out, "memory offset %p\n", (void *)g_memory_offset);
+    for (i = 0; i < sizeof w / sizeof w[0]; i++) {
+        uintptr_t want = (uintptr_t)w[i].mapped;
+        int shown = 0;
+        if (!want) {
+            fprintf(out, "%s: not mapped (window %llu MB)\n", w[i].name,
+                    (unsigned long long)(w[i].size >> 20));
+            continue;
+        }
+        if (m) {
+            rewind(m);
+            while (fgets(line, sizeof line, m)) {
+                unsigned long long lo, hi;
+                char perms[8];
+                if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3)
+                    continue;
+                if ((unsigned long long)want >= lo && (unsigned long long)want < hi) {
+                    fprintf(out, "%s: guest %08llX host %p perms %s range %llX-%llX\n",
+                            w[i].name, (unsigned long long)(want - g_memory_offset),
+                            (void *)want, perms, lo, hi);
+                    shown = 1;
+                    break;
+                }
+            }
+        }
+        if (!shown)
+            fprintf(out, "%s: guest %08llX host %p is in NO mapping\n",
+                    w[i].name, (unsigned long long)(want - g_memory_offset), (void *)want);
+    }
+    if (m)
+        fclose(m);
+    fflush(out);
+#endif
+}
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
     g_force_return = getenv("RECOMP_FORCE_RETURN") != NULL;
@@ -3450,6 +3564,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      */
     {
         uintptr_t contig_native = XBOX_CONTIG_BASE + g_memory_offset;
+    lay_trace("contig: begin");
         g_contig_mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
             0, (DWORD)XBOX_CONTIG_SIZE, NULL);
@@ -3460,6 +3575,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         if (!g_contig_memory)
             g_contig_memory = layout_commit_at((LPVOID)contig_native,
                                                XBOX_CONTIG_SIZE);
+        if (!g_contig_memory)
+            g_contig_memory = layout_take_over((void *)contig_native, XBOX_CONTIG_SIZE);
+    lay_trace("contig: taken over");
         if (g_contig_memory) {
             fprintf(stderr, "  Contiguous window: %u MB at Xbox VA 0x%08X\n",
                     XBOX_CONTIG_SIZE / (1024 * 1024), XBOX_CONTIG_BASE);
@@ -3501,6 +3619,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     {
         uintptr_t nv2a_native = XBOX_NV2A_BASE + g_memory_offset;
         g_nv2a_memory = layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE);
+        if (!g_nv2a_memory)
+            g_nv2a_memory = layout_take_over((void *)nv2a_native, XBOX_NV2A_SIZE);
+    lay_trace("nv2a: taken over");
         /* The pushbuffer survey rides on the same poll, so either
          * variable arms it. */
         s_nv2a_trace_kicks = getenv("RECOMP_NV2A_TRACE") != NULL;
@@ -3542,6 +3663,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     {
         uintptr_t mcpx_native = XBOX_MCPX_BASE + g_memory_offset;
         g_mcpx_memory = layout_commit_at((LPVOID)mcpx_native, XBOX_MCPX_SIZE);
+        if (!g_mcpx_memory)
+            g_mcpx_memory = layout_take_over((void *)mcpx_native, XBOX_MCPX_SIZE);
+    lay_trace("mcpx: taken over");
         g_mcpx_regs = g_mcpx_memory;
         if (g_mcpx_memory) {
             /* AC'97 codec ready.
@@ -3630,6 +3754,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 
         g_flash_memory = layout_commit_at((LPVOID)flash_native,
                                           XBOX_FLASH_SIZE);
+        if (!g_flash_memory)
+            g_flash_memory = layout_take_over((void *)flash_native, XBOX_FLASH_SIZE);
+    lay_trace("flash: taken over");
         if (g_flash_memory) {
             fprintf(stderr, "  Flash ROM aperture: %u MB at Xbox VA "
                     "0x%08X (zeroed, not a real BIOS image)\n",
@@ -3671,21 +3798,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         g_kernel_memory = g_contig_memory
             ? (void *)kernel_native
             : layout_commit_at((LPVOID)kernel_native, KERNEL_ALLOC_SIZE);
-#if !defined(_WIN32)
-        if (!g_kernel_memory) {
-            /* The window reservation leaves placeholders over the aperture
-             * ranges, and MAP_FIXED_NOREPLACE refuses to put a mapping on top
-             * of one. RenderWare reads this page whatever else failed, so take
-             * it over outright rather than leave a PROT_NONE hole. */
-            munmap((void *)kernel_native, KERNEL_ALLOC_SIZE);
-            {
-                void *p = mmap((void *)kernel_native, KERNEL_ALLOC_SIZE,
-                               PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-                g_kernel_memory = p == MAP_FAILED ? NULL : p;
-            }
-        }
-#endif
+        if (!g_kernel_memory)
+            g_kernel_memory = layout_take_over((void *)kernel_native, KERNEL_ALLOC_SIZE);
+    lay_trace("kernel: taken over");
         if (g_kernel_memory) {
             /* Zero-fill then set e_lfanew = 0x80 (offset to PE header).
              * With the rest zeroed, NumberOfSections = 0 and the INIT
@@ -3905,8 +4020,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     if (g_win_window_size)
         win_settle_placeholders();
 #endif
+    lay_trace("init: before WatchInit");
     xbox_WatchInit();
+    lay_trace("init: after WatchInit");
     fprintf(stderr, "xbox_MemoryLayoutInit: complete\n");
+    lay_trace("init: before report");
+    lay_report();
     return TRUE;
 }
 
