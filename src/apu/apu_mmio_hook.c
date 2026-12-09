@@ -162,6 +162,20 @@ static void apu_mmio_wr(void *dev, uint32_t off, uint64_t v, int size)
     mcpx_apu_mmio_write((MCPXAPUState *)dev, off, v, (unsigned)size);
 }
 
+/* No model: what an unmodelled register looks like to a title. Reads answer
+ * zero and writes go nowhere, which is what this aperture did before it was
+ * trapped -- the codec simply never acknowledges. */
+static uint64_t apu_null_rd(void *dev, uint32_t off, int size)
+{
+    (void)dev; (void)off; (void)size;
+    return 0;
+}
+
+static void apu_null_wr(void *dev, uint32_t off, uint64_t v, int size)
+{
+    (void)dev; (void)off; (void)v; (void)size;
+}
+
 /* Service one trapped APU access from a SIGBUS/SIGSEGV handler. ucv is the
  * handler's ucontext; is_write is advisory (the decoder reads the opcode).
  * Returns true when the access was emulated and pc advanced. */
@@ -172,8 +186,21 @@ bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
     uint32_t off = fault_xbox_va - APU_MMIO_BASE;
 
     (void)fault_addr; (void)is_write;
-    if (!g_apu_state || off >= APU_MMIO_SIZE)
+    if (off >= APU_MMIO_SIZE)
         return false;
+    if (!g_apu_state) {
+        /* Trapped, but nothing models it. Step over the access with a zero
+         * answer instead of ending the run: the guest has always seen an
+         * unarmed APU as a codec that never answers, and a fatal fault here
+         * stops the boot long before that answer can matter. */
+#if defined(__aarch64__)
+        if (mmio_emulate_a64(uc, off, NULL, apu_null_rd, apu_null_wr))
+#else
+        if (mmio_emulate_x86_64(uc, off, NULL, apu_null_rd, apu_null_wr))
+#endif
+            return true;
+        return false;
+    }
 #if defined(__aarch64__)
     if (mmio_emulate_a64(uc, off, g_apu_state, apu_mmio_rd, apu_mmio_wr))
 #else
