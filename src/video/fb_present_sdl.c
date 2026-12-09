@@ -34,6 +34,10 @@ static volatile int s_client_w, s_client_h;
 
 /* No frame counter in this presenter; the port's setting is still accepted. */
 void xbox_FramebufferSetFpsOverlay(int on) { (void)on; }
+int  xbox_FramebufferFpsOverlayOn(void) { return 0; }
+void xbox_FramebufferSetFullscreen(int on) { (void)on; }
+int  xbox_FramebufferIsFullscreen(void) { return 0; }
+void xbox_FramebufferMenu(const char *text) { (void)text; }
 
 int xbox_FramebufferClientSize(int *w, int *h)
 {

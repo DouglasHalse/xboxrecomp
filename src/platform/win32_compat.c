@@ -2438,3 +2438,142 @@ PVOID AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handl
 ULONG RemoveVectoredExceptionHandler(PVOID h) { (void)h; return 1; }
 
 #endif /* !_WIN32 */
+
+/* ---- Paths and INI files ----------------------------------------------- */
+
+DWORD GetModuleFileNameA(void *module, char *out, DWORD size)
+{
+    ssize_t n = readlink("/proc/self/exe", out, size ? size - 1 : 0);
+
+    (void)module;
+    if (n <= 0 || (DWORD)n >= size)
+        return 0;
+    out[n] = 0;
+    return (DWORD)n;
+}
+
+/* The first 'key=value' of [section]; def when the file, section or key is
+ * missing. Trailing spaces and CR are dropped from the value. */
+UINT GetPrivateProfileIntA(const char *section, const char *key, INT def,
+                           const char *path)
+{
+    char line[512], want[128];
+    FILE *f;
+    int in = 0;
+
+    if (!path || !(f = fopen(path, "r")))
+        return (UINT)def;
+    snprintf(want, sizeof want, "%s", key ? key : "");
+    while (fgets(line, sizeof line, f)) {
+        char *p = line, *e;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        e = p + strlen(p);
+        while (e > p && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'))
+            *--e = 0;
+        if (*p == '[' || *p == ';' || *p == '#') {
+            if (*p == '[') {
+                char *close = strchr(p, ']');
+                if (close) *close = 0;
+                in = section && !strcmp(p + 1, section);
+            }
+            continue;
+        }
+        if (!in)
+            continue;
+        {
+            char *eq = strchr(p, '=');
+
+            if (!eq)
+                continue;
+            *eq = 0;
+            e = eq;
+            while (e > p && (e[-1] == ' ' || e[-1] == '\t'))
+                *--e = 0;
+            if (strcmp(p, want))
+                continue;
+            fclose(f);
+            return (UINT)atoi(eq + 1);
+        }
+    }
+    fclose(f);
+    return (UINT)def;
+}
+
+/* Sets (or with value == NULL removes) one key of [section], keeping every
+ * other line. Written through a .tmp beside the file, then renamed. */
+BOOL WritePrivateProfileStringA(const char *section, const char *key,
+                                const char *value, const char *path)
+{
+    char src[1024], dst[1024], line[512], want[128];
+    FILE *f, *out;
+    int in = 0, done = 0, written_section = 0;
+
+    if (!path || !*path)
+        return 0;
+    snprintf(src, sizeof src, "%s", path);
+    snprintf(dst, sizeof dst, "%s.tmp", path);
+    snprintf(want, sizeof want, "%s", key ? key : "");
+    f = fopen(src, "r");
+    out = fopen(dst, "w");
+    if (!out) {
+        if (f) fclose(f);
+        return 0;
+    }
+    while (f && fgets(line, sizeof line, f)) {
+        char *p = line, *e;
+        char kept[512];
+
+        snprintf(kept, sizeof kept, "%s", line);
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '[') {
+            if (in && !done && value) {
+                fprintf(out, "%s=%s\n", want, value);
+                done = 1;
+            }
+            if (in && !done && !value)
+                done = 1;
+            e = p + strlen(p);
+            while (e > p && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'))
+                *--e = 0;
+            {
+                char *close = strchr(p, ']');
+                if (close) *close = 0;
+                in = section && !strcmp(p + 1, section);
+                if (in) written_section = 1;
+            }
+            fputs(kept, out);
+            continue;
+        }
+        if (in && !done) {
+            char probe[512], *eq;
+
+            snprintf(probe, sizeof probe, "%s", p);
+            if ((eq = strchr(probe, '=')) != NULL) {
+                char *t = eq;
+
+                *eq = 0;
+                while (t > probe && (t[-1] == ' ' || t[-1] == '\t'))
+                    *--t = 0;
+                if (!strcmp(probe, want)) {
+                    if (value)
+                        fprintf(out, "%s=%s\n", want, value);
+                    done = 1;
+                    continue;
+                }
+            }
+        }
+        fputs(kept, out);
+    }
+    if (f)
+        fclose(f);
+    if (value && !done) {
+        if (!written_section)
+            fprintf(out, "[%s]\n", section ? section : "");
+        fprintf(out, "%s=%s\n", want, value);
+    }
+    fclose(out);
+    return rename(dst, src) == 0;
+}

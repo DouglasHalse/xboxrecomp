@@ -297,6 +297,20 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
     pState->dwPacketNumber = kb.dwPacketNumber;
 }
 
+/* xbox_InputSetBlocked: while a host-side menu is open (a title's settings
+ * overlay) the guest sees every pad at rest; the menu reads the devices
+ * itself. Pad injections (xbox_PadInject / xbox_PadAuto) are not affected.
+ * The backends' xbox_InputGetState is renamed here and wrapped at the end. */
+static volatile int s_input_blocked;
+
+void xbox_InputSetBlocked(int on)
+{
+    s_input_blocked = on != 0;
+}
+
+#define xbox_InputGetState input_get_state_impl
+DWORD input_get_state_impl(DWORD dwPort, XBOX_INPUT_STATE *pState);
+
 /* ======================================================================== */
 #if defined(_WIN32)
 /* ====================  XInput backend  ================================== */
@@ -726,3 +740,12 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 }
 
 #endif /* _WIN32 */
+
+#undef xbox_InputGetState
+DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+{
+    DWORD r = input_get_state_impl(dwPort, pState);
+    if (r == ERROR_SUCCESS && s_input_blocked && pState)
+        memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
+    return r;
+}

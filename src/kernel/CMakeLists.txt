@@ -7,6 +7,7 @@ cmake_minimum_required(VERSION 3.20)
 set(KERNEL_SOURCES
     kernel_path.c
     kernel_iso.c      # game data from an ISO image or a directory
+    kernel_mods.c
     kernel_pool.c
     kernel_rtl.c
     kernel_memory.c

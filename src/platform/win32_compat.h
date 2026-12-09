@@ -71,6 +71,19 @@ extern "C" {
 #define CP_ACP    0u
 #define CP_UTF8   65001u
 
+/* ---- Paths and INI files ----------------------------------------------- */
+/* The port's in-game menu reads launcher.ini and asks for the executable's
+ * folder; both are Win32 calls, so they are here rather than in the port. */
+#ifndef MAX_PATH
+#define MAX_PATH 260
+#endif
+
+DWORD GetModuleFileNameA(void *module, char *out, DWORD size);
+UINT  GetPrivateProfileIntA(const char *section, const char *key, INT def,
+                           const char *path);
+BOOL  WritePrivateProfileStringA(const char *section, const char *key,
+                                const char *value, const char *path);
+
 /* ---- Callback typedefs ------------------------------------------------- */
 typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(LPVOID lpParameter);
 typedef VOID  (WINAPI *PAPCFUNC)(ULONG_PTR Parameter);
