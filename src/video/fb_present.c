@@ -397,6 +397,10 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
 /* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
  * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
  * gpu_present.c; the presenter letterboxes to any size.) */
+static volatile int s_fullscreen;       /* xbox_FramebufferIsFullscreen */
+static HWND s_fb_hwnd;                  /* for requests from other threads */
+#define WM_FB_REQUEST (WM_APP + 0x51)   /* wParam 1: fullscreen on/off (lParam) */
+
 static void fb_toggle_fullscreen(HWND h)
 {
     static int full;
@@ -420,7 +424,20 @@ static void fb_toggle_fullscreen(HWND h)
                      saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
         full = 0;
     }
+    s_fullscreen = full;
     fprintf(stderr, "[FBWIN] fullscreen %s\n", full ? "on" : "off");
+}
+
+/* From any thread: the window thread switches (WM_FB_REQUEST). */
+void xbox_FramebufferSetFullscreen(int on)
+{
+    if (s_fb_hwnd && (on != 0) != (s_fullscreen != 0))
+        PostMessageA(s_fb_hwnd, WM_FB_REQUEST, 1, on);
+}
+
+int xbox_FramebufferIsFullscreen(void)
+{
+    return s_fullscreen;
 }
 
 /* FPS overlay (F3, or RECOMP_FPS_OVERLAY=1 to start with it on): drawn
@@ -431,11 +448,6 @@ static void fb_toggle_fullscreen(HWND h)
  * flips. A 5x7 pixel font, scaled with the image. */
 static volatile LONG s_overlay = -1;
 
-/* A port's own screen turns the counter on and off (ui_overlay.h). */
-void xbox_FramebufferSetFpsOverlay(int on)
-{
-    InterlockedExchange(&s_overlay, on ? 1 : 0);
-}
 static LONG s_pres_shown, s_pres_loops;  /* window thread only */
 static double s_pres_work, s_pres_work_max, s_pres_present;
 
@@ -459,6 +471,11 @@ static void fps_overlay_toggle(void)
     InterlockedExchange(&s_overlay, !s_overlay);
 }
 
+void xbox_FramebufferSetFpsOverlay(int on)
+{
+    InterlockedExchange(&s_overlay, on != 0);
+}
+
 static int fps_overlay_on(void)
 {
     if (s_overlay < 0) {
@@ -466,6 +483,11 @@ static int fps_overlay_on(void)
         s_overlay = e && *e && *e != '0';
     }
     return s_overlay > 0;
+}
+
+int xbox_FramebufferFpsOverlayOn(void)
+{
+    return fps_overlay_on();
 }
 
 /* 5x7 glyphs, one byte per row, bit 4 = leftmost column. */
@@ -494,7 +516,11 @@ static const unsigned char *glyph(char ch)
         {'.', {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}}, {':', {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}},
         {'-', {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}}, {'/', {0x01,0x01,0x02,0x04,0x08,0x10,0x10}},
         {'(', {0x02,0x04,0x08,0x08,0x08,0x04,0x02}}, {')', {0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
-        {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}}};
+        {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}}, {'>', {0x08,0x04,0x02,0x01,0x02,0x04,0x08}},
+        {'<', {0x02,0x04,0x08,0x10,0x08,0x04,0x02}}, {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
+        {',', {0x00,0x00,0x00,0x00,0x0C,0x04,0x08}}, {'=', {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}},
+        {'\'', {0x04,0x04,0x08,0x00,0x00,0x00,0x00}}, {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}},
+        {'?', {0x0E,0x11,0x01,0x02,0x04,0x00,0x04}}, {'&', {0x0C,0x12,0x14,0x08,0x15,0x12,0x0D}}};
     size_t i;
     if (ch >= '0' && ch <= '9')
         return g_digits[ch - '0'];
@@ -542,6 +568,95 @@ void xbox_FramebufferOsd(const char *text)
 {
     snprintf(s_osd_text, sizeof s_osd_text, "%s", text ? text : "");
     InterlockedExchange(&s_osd_until, (LONG)GetTickCount() + 3000);
+}
+
+/* xbox_FramebufferMenu: a menu over the frame (a title's settings menu).
+ * Lines separated by '\n'; the first is the title; a line starting with
+ * '>' is the selected one (drawn highlighted, without the '>'). NULL or ""
+ * takes it away. */
+static char s_menu_text[2048];
+static volatile LONG s_menu_on;
+static SRWLOCK s_menu_lock = SRWLOCK_INIT;
+
+void xbox_FramebufferMenu(const char *text)
+{
+    AcquireSRWLockExclusive(&s_menu_lock);
+    snprintf(s_menu_text, sizeof s_menu_text, "%s", text ? text : "");
+    ReleaseSRWLockExclusive(&s_menu_lock);
+    InterlockedExchange(&s_menu_on, text && *text);
+}
+
+static void menu_text_at(uint32_t *px, uint32_t w, uint32_t h, const char *t, int len,
+                         int x0, int y0, int sc, uint32_t color)
+{
+    int i, r, cx, x, y;
+    for (i = 0; i < len; i++) {
+        const unsigned char *g = glyph(t[i]);
+        int gx = x0 + i * 6 * sc;
+        if (!g)
+            continue;
+        for (r = 0; r < 7; r++)
+            for (cx = 0; cx < 5; cx++)
+                if (g[r] & (0x10 >> cx))
+                    for (y = y0 + r * sc; y < y0 + (r + 1) * sc && y < (int)h; y++)
+                        for (x = gx + cx * sc; x < gx + (cx + 1) * sc && x < (int)w; x++)
+                            if (x >= 0 && y >= 0)
+                                px[(size_t)y * w + x] = color;
+    }
+}
+
+static void menu_draw(uint32_t *px, uint32_t w, uint32_t h)
+{
+    char text[2048];
+    const char *lines[64];
+    int lens[64], n = 0, maxlen = 0, sc, lh, bw, bh, bx, by, i, x, y;
+    char *p;
+    if (!s_menu_on || !px || w < 160 || h < 120)
+        return;
+    AcquireSRWLockShared(&s_menu_lock);
+    memcpy(text, s_menu_text, sizeof text);
+    ReleaseSRWLockShared(&s_menu_lock);
+    text[sizeof text - 1] = 0;
+    for (p = text; *p && n < 64; ) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        lines[n] = p;
+        lens[n] = (int)strlen(p);
+        if (lens[n] > maxlen) maxlen = lens[n];
+        n++;
+        if (!e) break;
+        p = e + 1;
+    }
+    if (!n)
+        return;
+    sc = (int)(h / 300u);
+    if (sc < 2) sc = 2;
+    while (sc > 1 && ((maxlen + 4) * 6 * sc > (int)w || (n + 2) * 11 * sc > (int)h))
+        sc--;
+    lh = 11 * sc;
+    bw = (maxlen + 4) * 6 * sc;
+    bh = (n + 1) * lh + lh / 2;
+    bx = ((int)w - bw) / 2; by = ((int)h - bh) / 2;
+    if (bx < 0) bx = 0;
+    if (by < 0) by = 0;
+    for (y = by; y < by + bh && y < (int)h; y++)            /* darkened panel */
+        for (x = bx; x < bx + bw && x < (int)w; x++) {
+            uint32_t q = px[(size_t)y * w + x];
+            px[(size_t)y * w + x] = ((q >> 4) & 0x0F0F0F) + 0x0E121A;
+        }
+    for (i = 0; i < n; i++) {
+        int sel = lines[i][0] == '>';
+        const char *t = lines[i] + sel;
+        int len = lens[i] - sel, ty = by + lh / 2 + i * lh + (i ? lh / 2 : 0);
+        uint32_t col = i == 0 ? 0x80D0FF : 0xE8E8E8;
+        if (sel) {
+            for (y = ty - sc * 2; y < ty + 9 * sc && y < (int)h; y++)
+                for (x = bx + sc * 3; x < bx + bw - sc * 3 && x < (int)w; x++)
+                    px[(size_t)y * w + x] = 0x24507A;
+            col = 0xFFE060;
+        }
+        menu_text_at(px, w, h, t, len, bx + 2 * 6 * sc, ty, sc, col);
+    }
 }
 
 static void fps_overlay_draw(uint32_t *px, uint32_t w, uint32_t h)
@@ -594,6 +709,11 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
+    if (m == WM_FB_REQUEST) {
+        if (w == 1 && (l != 0) != (s_fullscreen != 0))
+            fb_toggle_fullscreen(h);
+        return 0;
+    }
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:
@@ -1019,6 +1139,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         return 0;
     }
     hdc = GetDC(hwnd);
+    s_fb_hwnd = hwnd;
     {
         /* RECOMP_FULLSCREEN=1: start in borderless fullscreen (F11 /
          * Alt+Enter still toggle) -- the launcher's "Fullscreen" box. */
@@ -1075,6 +1196,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 LONG k = s_hi_front;
                 double tw0 = pres_now_ms(), tw1;
                 fps_overlay_draw(s_hi[k], s_hi_w[k], s_hi_h[k]);
+                menu_draw(s_hi[k], s_hi_w[k], s_hi_h[k]);
                 if (s_seq_want)
                     seq_frame(s_hi[k], s_hi_w[k], s_hi_h[k]);
                 tw1 = pres_now_ms();
@@ -1099,6 +1221,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             xbox_FramebufferApplyGamma(s_rgb, (size_t)s_fb_width * s_fb_height);
             if (gpu_present_active()) {
                 fps_overlay_draw(s_rgb, s_fb_width, s_fb_height);
+                menu_draw(s_rgb, s_fb_width, s_fb_height);
                 if (!gpu_present_frame_size(s_rgb, s_fb_width, s_fb_height))  /* vsync-paced, unless occluded */
                     Sleep(16);
             }

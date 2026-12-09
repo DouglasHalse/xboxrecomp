@@ -5967,12 +5967,55 @@ int nv2a_exec_tex_info(int stage, Nv2aTexInfo *info)
 static const Texture *s_dec_tex;
 static uint32_t *s_dec_out;
 
+/* RECOMP_DXT_BLOCK_DECODE=0: decode DXT textures texel by texel as before. */
+static int getenv_fast_dxt_off(void)
+{
+    static int off = -1;
+    if (off < 0) {
+        const char *e = getenv("RECOMP_DXT_BLOCK_DECODE");
+        off = e && e[0] == '0';
+    }
+    return off;
+}
+
+/* A DXT texture, block rows k, k+n, ...: each 4x4 block decoded once
+ * (d3d8_dxt_decode_block) straight into the image. Through sample_tex every
+ * texel looked its block up and a miss decoded it texel by texel -- 76 ms
+ * of CPU for the ~470 textures a race start brings in at once, most of a
+ * 132 ms frame. */
+static void tex_decode_dxt_job(int k, int n)
+{
+    const Texture *t = s_dec_tex;
+    uint32_t bb = d3d8_format_dxt_block_bytes(t->color);
+    uint32_t bw = (t->width + 3) >> 2, bh = (t->height + 3) >> 2;
+    uint32_t faces = t->cube ? 6 : 1, stride = t->cube ? tex_face_stride(t) : 0;
+    uint32_t r, bx, i, px[16];
+    for (r = (uint32_t)k; r < bh * faces; r += (uint32_t)n) {
+        uint32_t face = r / bh, by = r % bh;
+        const uint8_t *row = XBOX_HOST(t->offset + face * stride) + (size_t)by * bw * bb;
+        for (bx = 0; bx < bw; bx++) {
+            if (!d3d8_dxt_decode_block(row + (size_t)bx * bb, t->color, px))
+                for (i = 0; i < 16; i++)
+                    px[i] = 0xFFFF00FFu;
+            for (i = 0; i < 16; i++) {
+                uint32_t x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
+                if (x < t->width && y < t->height)
+                    s_dec_out[((size_t)face * t->height + y) * t->width + x] = px[i];
+            }
+        }
+    }
+}
+
 /* Rows k, k+n, ... of the texture being decoded. */
 static void tex_decode_job(int k, int n)
 {
     const Texture *t = s_dec_tex;
     uint32_t x, y, rows = t->cube ? t->height * 6 : t->height;
     uint32_t stride = t->cube ? tex_face_stride(t) : 0;
+    if (d3d8_format_dxt_block_bytes(t->color) && !getenv_fast_dxt_off()) {
+        tex_decode_dxt_job(k, n);
+        return;
+    }
     for (y = (uint32_t)k; y < rows; y += (uint32_t)n)
         for (x = 0; x < t->width; x++) {
             uint32_t argb = 0xFFFF00FFu;

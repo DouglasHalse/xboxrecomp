@@ -1609,6 +1609,10 @@ static DWORD WINAPI nv2a_reg_ack_thread(LPVOID param)
     QueryPerformanceFrequency(&freq);
     idle_ticks = freq.QuadPart * (e ? atoi(e) : 2000) / 1000000;
     QueryPerformanceCounter(&last);
+    /* D3D's kickoff spins until this thread clears the flush bit; after a
+     * quiet spell it Sleep(1)-polls, and at normal priority a busy PC woke
+     * it 15-30 ms late (CLAUDE.md "FPS DROPS"). */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         /* Only the PFB flush bit (NV2A_ACK[0]). The interrupt status
@@ -1910,6 +1914,11 @@ static DWORD WINAPI nv2a_intr_thread(LPVOID param)
     volatile uint32_t *pcrtc = (volatile uint32_t *)((char *)param + 0x600100);
     volatile uint32_t *pmc   = (volatile uint32_t *)((char *)param + 0x000100);
 
+    /* The title spins on what this thread clears (D3D's vblank DPC holds the
+     * guest CPU meanwhile): at normal priority a busy PC left it unwoken for
+     * 15-30 ms at a time. It sleeps almost always, so time-critical costs
+     * nothing. */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         if (*pcrtc == 1u)                       /* acknowledged: marker gone */
             *pcrtc = 0;

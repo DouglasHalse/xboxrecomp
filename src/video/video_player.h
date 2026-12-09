@@ -71,6 +71,14 @@ int  xbox_FramebufferDumpBmp(const char *path);
 void xbox_FramebufferSnapshot(const char *path);
 /* A short message on screen for ~3 s (a setting changed with a key). */
 void xbox_FramebufferOsd(const char *text);
+/* A menu drawn over the frame: lines separated by '\n', the first is the
+ * title, one starting with '>' is highlighted; NULL or "" removes it. */
+void xbox_FramebufferMenu(const char *text);
+/* The FPS counter (F3) and borderless fullscreen (F11), from any thread. */
+void xbox_FramebufferSetFpsOverlay(int on);
+int  xbox_FramebufferFpsOverlayOn(void);
+void xbox_FramebufferSetFullscreen(int on);
+int  xbox_FramebufferIsFullscreen(void);
 /* Title bar: "<XBE title> | FPS: n | draws: n". The name is the certificate's
  * UTF-16 title (40 chars max); the stats come from each flip. */
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
