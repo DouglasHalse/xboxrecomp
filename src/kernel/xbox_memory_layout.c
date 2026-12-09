@@ -940,8 +940,10 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
         return 0;
     /* The APU decodes the direction from the opcode; is_write is advisory. */
     if (va >= MMIO_APU_BASE && va < MMIO_APU_END)
-        return g_apu_state
-            && apu_hook_handle_mmio_posix(ucv, fault, va, 0);
+        /* No model gate: the hook answers zero and steps over the access when
+         * nothing models the register. Gated here instead, the hook was never
+         * reached without a model, and the first APU touch ended the run. */
+        return apu_hook_handle_mmio_posix(ucv, fault, va, 0);
     if (xbox_Ac97PosixFault(ucv, fault))
         return 1;
     if (xbox_OhciOwnsAddress(va))
