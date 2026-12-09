@@ -726,6 +726,14 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
  * xbox_MemoryLayoutInit calls it; without the call it is 16 KB. */
 void xbox_file_set_init_flags(uint32_t init_flags);
 
+/* Read a game file into memory, host copy first and the mounted image second
+ * (kernel_iso.c). 1 on success with a malloc'd buffer, 0 when neither has it. */
+int xbox_read_game_file(const char *host_path, void **data, size_t *size);
+
+/* 1 when the file is on the host or in the mounted image (kernel_iso.c). */
+int xbox_game_file_exists(const char *host_path);
+
+
 /* NtSetInformationFile(FileRenameInformation), with the guest's
  * FILE_RENAME_INFORMATION already unpacked: its FileName is a guest pointer,
  * so only the bridge can read it. NewName->RootDirectory is a host HANDLE or

@@ -1056,7 +1056,11 @@ static void *thread_trampoline(void *arg)
         for (i = 0; i < (int)(8 * sizeof s_process_mask) && i < CPU_SETSIZE; i++)
             if (s_process_mask & ((DWORD_PTR)1 << i))
                 CPU_SET(i, &set);
+#if defined(__ANDROID__)
+        sched_setaffinity(0, sizeof set, &set);   /* Bionic has no pthread_*_np */
+#else
         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+#endif
     }
 #endif
 
@@ -1173,7 +1177,14 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD) return FALSE;
+#if defined(__ANDROID__)
+    /* Bionic has no pthread_cancel and Android has no async thread teardown:
+     * mark the thread exited (its waiters see the exit code) and let it run
+     * out. The guest's own TerminateThread calls are rare. */
+    (void)exitCode;
+#else
     pthread_cancel(o->thread);
+#endif
     pthread_mutex_lock(&o->lock);
     o->exit_code = exitCode;
     o->exited    = 1;
@@ -1209,7 +1220,16 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
         DWORD_PTR prev = 0;
         cpu_set_t set;
         int i;
-        if (pthread_getaffinity_np(th, sizeof set, &set) == 0)
+        int got, put;
+        /* Bionic has no pthread_*affinity_np: sched_* work on a tid there. */
+#if defined(__ANDROID__)
+        pid_t tid = pthread_gettid_np(th);
+        got = sched_getaffinity(tid, sizeof set, &set);
+#else
+        (void)th;
+        got = pthread_getaffinity_np(th, sizeof set, &set);
+#endif
+        if (got == 0)
             for (i = 0; i < (int)(8 * sizeof prev) && i < CPU_SETSIZE; i++)
                 if (CPU_ISSET(i, &set))
                     prev |= (DWORD_PTR)1 << i;
@@ -1217,7 +1237,12 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
         for (i = 0; i < (int)(8 * sizeof mask) && i < CPU_SETSIZE; i++)
             if (mask & ((DWORD_PTR)1 << i))
                 CPU_SET(i, &set);
-        if (pthread_setaffinity_np(th, sizeof set, &set) != 0)
+#if defined(__ANDROID__)
+        put = sched_setaffinity(tid, sizeof set, &set);
+#else
+        put = pthread_setaffinity_np(th, sizeof set, &set);
+#endif
+        if (put != 0)
             return 0;
         return prev ? prev : mask;
     }
@@ -1747,7 +1772,14 @@ VOID SecureZeroMemory(PVOID ptr, SIZE_T cnt)
 #if defined(__APPLE__)
     memset_s(ptr, cnt, 0, cnt);
 #else
+#if defined(__ANDROID__)
+    /* Bionic's explicit_bzero arrives after our API level; the barrier keeps
+     * the compiler from dropping the stores. */
+    memset(ptr, 0, cnt);
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#else
     explicit_bzero(ptr, cnt);
+#endif
 #endif
 }
 

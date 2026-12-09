@@ -17,7 +17,7 @@ if(WIN32)
     # Offline smoke test for the pure format layer (no D3D11 device needed).
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_smoke
                      ${CMAKE_CURRENT_BINARY_DIR}/d3d8_smoke)
-elseif(EMSCRIPTEN)
+elseif(EMSCRIPTEN OR ANDROID)
     # The GL HLE path serves titles that call D3D through the kernel; SSX 3
     # links its own D3D and draws through the NV2A executor.
     add_library(xbox_d3d8 INTERFACE)

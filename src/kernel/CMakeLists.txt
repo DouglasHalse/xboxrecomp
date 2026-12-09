@@ -7,6 +7,7 @@ cmake_minimum_required(VERSION 3.20)
 set(KERNEL_SOURCES
     kernel_path.c
     kernel_mods.c
+    kernel_iso.c      # game data from an ISO image or a directory
     kernel_pool.c
     kernel_rtl.c
     kernel_memory.c
@@ -50,7 +51,7 @@ if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/
     # include path that "platform/xbox_winnt.h" resolves against.
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
-elseif(EMSCRIPTEN)
+elseif(EMSCRIPTEN OR ANDROID)
     # kernel_crypto.c is self-contained; nothing calls into OpenSSL.
     target_link_libraries(xbox_kernel PUBLIC platform)
 else()

@@ -4,6 +4,7 @@ add_library(xbox_video STATIC
     video_pump.c
     fb_present.c
     fb_gamma.c
+    ui_overlay.c            # the port's own screens, drawn over the frame
 )
 target_include_directories(xbox_video PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -30,4 +31,10 @@ else()
     find_package(SDL2 REQUIRED)
     target_sources(xbox_video PRIVATE fb_present_sdl.c)
     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
+    if(ANDROID)
+        # On-screen controls, drawn by the SDL presenter; and the header is
+        # spelled <SDL2/SDL.h>, so a prefixed SDL2 needs its parent on the path.
+        target_sources(xbox_video PRIVATE touch_pad.c)
+        target_include_directories(xbox_video PRIVATE "${SDL2_INCLUDE_DIRS}/..")
+    endif()
 endif()

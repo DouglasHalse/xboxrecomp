@@ -4073,6 +4073,12 @@ class BatchTranslator:
                 print(f"  Wrote {c_path} ({len(chunk)} functions)",
                       file=sys.stderr)
 
+        # A previous lift may have stubbed calls this one resolved; the file is
+        # in the gen dir, so a stale copy is compiled and fails the build.
+        _stale_stub = os.path.join(output_dir, f"{prefix}_stubs_unresolved.c")
+        if not unresolved and os.path.exists(_stale_stub):
+            os.remove(_stale_stub)
+
         # Emit the stub bodies for call targets with no definition.
         if unresolved:
             stub_path = os.path.join(output_dir, f"{prefix}_stubs_unresolved.c")
@@ -4172,6 +4178,39 @@ class BatchTranslator:
 
             write_if_changed(stub_path, "\n".join(stub_lines))
             generated_files.append(stub_path)
+
+
+            # Lifting a stub body is lifting: a tail jmp out of an entry stub
+            # reaches addresses no earlier pass saw, and those end up neither
+            # declared nor defined -- a build error in the title that has them.
+            # Repeat until no new target appears, then restate the header so
+            # every stub it calls is declared.
+            while True:
+                late = {a: n for a, n in
+                        self.translator.lifter.referenced_calls.items()
+                        if n not in defined and a not in unresolved}
+                if not late:
+                    break
+                unresolved.update(late)
+                late_lines = []
+                for addr in sorted(late):
+                    popped = self.translator._stub_ret_bytes(addr)
+                    late_lines.append(
+                        f"void {late[addr]}(void) {{ RECOMP_STUB_HIT(0x{addr:08X}u); "
+                        f"g_esp += {4 + popped}; /* 0x{addr:08X}: late */ }}")
+                stub_lines[-1:-1] = late_lines
+                write_if_changed(stub_path, "\n".join(stub_lines))
+
+            header_txt = open(header_path, encoding="utf-8").read()
+            marker = "/* Unresolved call targets (stubbed) */"
+            if marker in header_txt:
+                head, rest = header_txt.split(marker, 1)
+                tail = rest.split("#endif /* RECOMP_FUNCS_H */", 1)[-1]
+                decls = "".join(f"void {unresolved[a]}(void);\n"
+                                for a in sorted(unresolved))
+                write_if_changed(header_path,
+                                 head + marker + "\n" + decls +
+                                 "#endif /* RECOMP_FUNCS_H */" + tail)
 
             if verbose:
                 print(f"  Wrote {stub_path} ({len(unresolved)} stubs, "
