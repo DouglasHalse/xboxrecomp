@@ -3671,6 +3671,21 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         g_kernel_memory = g_contig_memory
             ? (void *)kernel_native
             : layout_commit_at((LPVOID)kernel_native, KERNEL_ALLOC_SIZE);
+#if !defined(_WIN32)
+        if (!g_kernel_memory) {
+            /* The window reservation leaves placeholders over the aperture
+             * ranges, and MAP_FIXED_NOREPLACE refuses to put a mapping on top
+             * of one. RenderWare reads this page whatever else failed, so take
+             * it over outright rather than leave a PROT_NONE hole. */
+            munmap((void *)kernel_native, KERNEL_ALLOC_SIZE);
+            {
+                void *p = mmap((void *)kernel_native, KERNEL_ALLOC_SIZE,
+                               PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                g_kernel_memory = p == MAP_FAILED ? NULL : p;
+            }
+        }
+#endif
         if (g_kernel_memory) {
             /* Zero-fill then set e_lfanew = 0x80 (offset to PE header).
              * With the rest zeroed, NumberOfSections = 0 and the INIT
