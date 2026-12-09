@@ -68,7 +68,8 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
 
 static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES)
+        return;
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
     if (d->vp.filters[v].resampler) {
@@ -114,6 +115,8 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
 static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                            hwaddr offset, uint32_t mask, uint32_t val)
 {
+    if (voice_handle >= MCPX_HW_MAX_VOICES)
+        return;
     hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
     uint32_t v = ldl_le_phys(address_space_memory, voice + offset) & ~mask;
     stl_le_phys(address_space_memory, voice + offset,
@@ -147,10 +150,17 @@ volatile long g_apu_lock_waiters;
 
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
-    uint64_t mask = 1ULL << (v % 64);
-    volatile uint64_t *slot = &d->vp.voice_locked[v / 64];
+    uint64_t mask;
+    volatile uint64_t *slot;
 
-    assert(v < MCPX_HW_MAX_VOICES);
+    /* The handle comes from the guest, and assert() is compiled out of release
+     * builds, so an out-of-range one indexed past the bitmap -- a write into
+     * whatever the allocator had put after the state. Drop it instead. */
+    if (v >= MCPX_HW_MAX_VOICES)
+        return;
+    mask = 1ULL << (v % 64);
+    slot = &d->vp.voice_locked[v / 64];
+
     /* This sets or clears one bit in the voice-locked map -- nothing else.
      * Taking the APU mutex for it was the guest's hot path: DirectSound locks
      * and unlocks a voice around every update, so the map was held for the
@@ -174,8 +184,11 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 
 static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
-    uint64_t mask = 1ULL << (v % 64);
+    uint64_t mask;
+
+    if (v >= MCPX_HW_MAX_VOICES)
+        return false;
+    mask = 1ULL << (v % 64);
     return (qatomic_read(&d->vp.voice_locked[v / 64]) & mask) != 0;
 }
 
@@ -218,6 +231,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
 
         list = GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_LST);
+        /* A guest field: 0 would index voice_list_regs[-1]. */
+        if (list == 0)
+            list = NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT;
         if (list != NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST_INHERIT) {
             unsigned int top_reg = voice_list_regs[list - 1].top;
             voice_set_mask(d, (uint16_t)selected_handle,
