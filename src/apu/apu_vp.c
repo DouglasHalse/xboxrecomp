@@ -200,6 +200,16 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
                                int8_t value)
 {
     int entry = d->vp.hrtf.current_entry;
+
+    /* The entry comes straight from SET_CURRENT_HRTF_ENTRY, and the tap from
+     * the coefficient methods that follow it: a value the model does not
+     * check is a write past the table, into the rest of the state and then
+     * off the end of it. The guest reached this while the title booted and
+     * the process died later in an unrelated allocation. */
+    if (entry < 0 || entry >= HRTF_ENTRY_COUNT)
+        return;
+    if (channel < 0 || channel > 1 || coeff_idx < 0 || coeff_idx >= HRTF_NUM_TAPS)
+        return;
     d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
 }
 
@@ -350,8 +360,9 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         break;
 
     case NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY:
-        d->vp.hrtf.current_entry =
-            GET_MASK(argument, NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY_HANDLE);
+        slot = GET_MASK(argument, NV1BA0_PIO_SET_CURRENT_HRTF_ENTRY_HANDLE);
+        if (slot < HRTF_ENTRY_COUNT)
+            d->vp.hrtf.current_entry = (int)slot;
         break;
 
     case NV1BA0_PIO_SET_CURRENT_VOICE:
@@ -394,8 +405,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
                        NV_PAVS_VOICE_CFG_HRTF_TARGET,
                        NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
         if (current_voice < MCPX_HW_MAX_3D_VOICES &&
+            handle >= 0 && handle < HRTF_ENTRY_COUNT &&
             handle != HRTF_NULL_HANDLE) {
-            assert(handle < HRTF_ENTRY_COUNT);
             hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
                                           d->vp.hrtf.entries[handle].hrir,
                                           d->vp.hrtf.entries[handle].itd);
@@ -482,7 +493,13 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     case NV1BA0_PIO_SET_VOICE_SSL_A: {
         int ssl = 0;
         int current_voice = d->regs[NV_PAPU_FECV];
-        assert(current_voice < MCPX_HW_MAX_VOICES);
+
+        /* FECV is whatever the guest last wrote, and the name it
+         * indexes is an array in this struct: assert() is gone in a
+         * release build, so anything past it is a write of the
+         * guest's choosing over the model's own state. */
+        if (current_voice < 0 || current_voice >= MCPX_HW_MAX_VOICES)
+            break;
         d->vp.ssl[current_voice].base[ssl] =
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
@@ -492,7 +509,13 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     case NV1BA0_PIO_SET_VOICE_SSL_B: {
         int ssl = 1;
         int current_voice = d->regs[NV_PAPU_FECV];
-        assert(current_voice < MCPX_HW_MAX_VOICES);
+
+        /* FECV is whatever the guest last wrote, and the name it
+         * indexes is an array in this struct: assert() is gone in a
+         * release build, so anything past it is a write of the
+         * guest's choosing over the model's own state. */
+        if (current_voice < 0 || current_voice >= MCPX_HW_MAX_VOICES)
+            break;
         d->vp.ssl[current_voice].base[ssl] =
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
@@ -762,7 +785,8 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
 static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                        int num_samples_requested)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES)
+        return 0;
     bool stereo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
     unsigned int channels = stereo ? 2 : 1;
@@ -1009,7 +1033,8 @@ static void voice_process(MCPXAPUState *d,
                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
                           uint16_t v, int voice_list)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES)
+        return;
     bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
     unsigned int channels = stereo ? 2 : 1;
