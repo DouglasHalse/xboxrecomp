@@ -2908,6 +2908,10 @@ static void lay_report(void)
         return;
     m = fopen("/proc/self/maps", "r");
     fprintf(out, "memory offset %p\n", (void *)g_memory_offset);
+    /* The span a fault address has to be read against: without it the guest VA
+     * printed beside a fault cannot be told from host memory near it. */
+    fprintf(out, "span    : base %p size %#llx whole-window %d\n", (void *)g_span_base,
+            (unsigned long long)g_span_size, (int)g_span_whole_window);
     for (i = 0; i < sizeof w / sizeof w[0]; i++) {
         uintptr_t want = (uintptr_t)w[i].mapped;
         int shown = 0;
