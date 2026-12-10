@@ -17,6 +17,8 @@
 #include <stdlib.h>
 
 #include <string.h>
+#include <time.h>
+#include <android/log.h>
 #include <ctype.h>
 
 /* ---- descriptors ------------------------------------------------------- */
@@ -633,6 +635,30 @@ static void pad_touch_apply(int pad, uint8_t *out)
 
 int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
+#if defined(__ANDROID__)
+    /* RECOMP_PAD_TRACE: how often the guest asks the emulated pad for a
+     * report. A screen that stops asking is a different fault from one that
+     * asks and ignores the answer. */
+    {
+        static int on = -1;
+        static unsigned long calls, last_sec;
+        unsigned long now;
+
+        if (on < 0)
+            on = getenv("RECOMP_PAD_TRACE") != NULL;
+        if (on) {
+            calls++;
+            now = (unsigned long)time(NULL);
+            if (now != last_sec) {
+                if (last_sec)
+                    __android_log_print(ANDROID_LOG_INFO, "SSX3PAD",
+                                        "%lu reports/s pad=%d", calls, pad);
+                calls = 0;
+                last_sec = now;
+            }
+        }
+    }
+#endif
     XBOX_INPUT_STATE state;
     const XBOX_GAMEPAD *g;
     uint8_t synth = synthetic_buttons();
