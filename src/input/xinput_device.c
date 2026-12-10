@@ -12,16 +12,13 @@
 
 #include "xinput_xbox.h"
 #include "keyboard.h"
-#if defined(__ANDROID__)
-#include "../video/touch_pad.h"   /* the on-screen pad, on the path the title polls */
-#endif
 #include "../video/ui_overlay.h"   /* a port screen may swallow the pad buttons */
-#if defined(__ANDROID__)
-#endif
 #include "mkb_input.h"
 #include "input_map.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <android/log.h>
 #include <stdio.h>
 
 /* ---- bindings: keys.ini ---------------------------------------------------
@@ -652,17 +649,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         SDL_UnlockJoysticks();
         if (dwPort == 0 && kb_poll(pState))
             return ERROR_SUCCESS;
-#if defined(__ANDROID__)
-        /* On a phone the on-screen pad is the controller: report it as one,
-         * or the title has nothing to read and the pad is a drawing. */
-        if (dwPort == 0) {
-            memset(pState, 0, sizeof *pState);
-            pState->dwPacketNumber = ++g_packet[0];
-            if (touch_pad_xinput(&pState->Gamepad.wButtons
-                                 , pState->Gamepad.bAnalogButtons))
-                return ERROR_SUCCESS;
-        }
-#endif
+
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
@@ -698,12 +685,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     if (dwPort == 0)
         keyboard_merge(pState);
-#if defined(__ANDROID__)
-    /* The pad rides the pad's own state, so the two cannot disagree. */
-    if (dwPort == 0)
-        touch_pad_xinput(&pState->Gamepad.wButtons
-                         , pState->Gamepad.bAnalogButtons);
-#endif
+
     /* A port screen inspects the buttons here and may swallow them. */
     if (dwPort == 0 && xbox_ui_buttons &&
         !xbox_ui_buttons(&pState->Gamepad.wButtons, pState->Gamepad.bAnalogButtons)) {
@@ -771,9 +753,43 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 #endif /* _WIN32 */
 
 #undef xbox_InputGetState
+
+#if defined(__ANDROID__)
+/* RECOMP_PAD_TRACE: one line a second naming the ports the title polls. A
+ * screen that draws but answers nothing looks exactly like a dead pad, and
+ * a call counter is what tells the two apart. */
+static void pad_trace(DWORD port, DWORD result)
+{
+    static int on = -1;
+    static unsigned long calls, mask, found, last_sec;
+    unsigned long now;
+
+    if (on < 0)
+        on = getenv("RECOMP_PAD_TRACE") != NULL;
+    if (!on)
+        return;
+    calls++;
+    mask |= 1ul << (port & 31);
+    if (result == ERROR_SUCCESS)
+        found++;
+    now = (unsigned long)time(NULL);
+    if (now == last_sec)
+        return;
+    if (last_sec)
+        __android_log_print(ANDROID_LOG_INFO, "SSX3PAD", "%lu calls/s ok=%lu ports=0x%lx", calls, found, mask);
+    calls = 0;
+    found = 0;
+    mask = 0;
+    last_sec = now;
+}
+#endif
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     DWORD r = input_get_state_impl(dwPort, pState);
+#if defined(__ANDROID__)
+    pad_trace(dwPort, r);
+#endif
     if (r == ERROR_SUCCESS && s_input_blocked && pState)
         memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
     return r;

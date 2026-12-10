@@ -29,11 +29,5 @@ void touch_pad_render(SDL_Renderer *ren);
 /* 1 when the pad is showing. */
 int touch_pad_enabled(void);
 
-/* The pad's own buttons as the title reads them, on the XInput path -- the one
- * a title polls. The device report above is a different path and a title that
- * reads XInput never sees it; without this the controls draw and do nothing.
- * Returns 1 when the pad is up, having OR-ed its buttons into `buttons` and
- * raised its own pressures in `analog` (A B X Y Black White L R). */
-int touch_pad_xinput(unsigned short *buttons, unsigned char *analog);
 
 #endif /* XBOX_TOUCH_PAD_H */
