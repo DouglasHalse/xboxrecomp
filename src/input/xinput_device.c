@@ -12,6 +12,12 @@
 
 #include "xinput_xbox.h"
 #include "keyboard.h"
+#if defined(__ANDROID__)
+#include "../video/touch_pad.h"   /* the on-screen pad, on the path the title polls */
+#endif
+#include "../video/ui_overlay.h"   /* a port screen may swallow the pad buttons */
+#if defined(__ANDROID__)
+#endif
 #include "mkb_input.h"
 #include "input_map.h"
 #include <stdlib.h>
@@ -646,6 +652,17 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         SDL_UnlockJoysticks();
         if (dwPort == 0 && kb_poll(pState))
             return ERROR_SUCCESS;
+#if defined(__ANDROID__)
+        /* On a phone the on-screen pad is the controller: report it as one,
+         * or the title has nothing to read and the pad is a drawing. */
+        if (dwPort == 0) {
+            memset(pState, 0, sizeof *pState);
+            pState->dwPacketNumber = ++g_packet[0];
+            if (touch_pad_xinput(&pState->Gamepad.wButtons
+                                 , pState->Gamepad.bAnalogButtons))
+                return ERROR_SUCCESS;
+        }
+#endif
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
@@ -681,6 +698,18 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     if (dwPort == 0)
         keyboard_merge(pState);
+#if defined(__ANDROID__)
+    /* The pad rides the pad's own state, so the two cannot disagree. */
+    if (dwPort == 0)
+        touch_pad_xinput(&pState->Gamepad.wButtons
+                         , pState->Gamepad.bAnalogButtons);
+#endif
+    /* A port screen inspects the buttons here and may swallow them. */
+    if (dwPort == 0 && xbox_ui_buttons &&
+        !xbox_ui_buttons(&pState->Gamepad.wButtons, pState->Gamepad.bAnalogButtons)) {
+        pState->Gamepad.wButtons = 0;
+        memset(pState->Gamepad.bAnalogButtons, 0, sizeof pState->Gamepad.bAnalogButtons);
+    }
     return ERROR_SUCCESS;
 }
 

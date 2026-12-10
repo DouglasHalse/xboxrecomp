@@ -9,6 +9,10 @@
 #define _GNU_SOURCE
 #include <SDL2/SDL.h>
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+#include "ui_overlay.h"       /* the port's own screens, over the frame */
+#if defined(__ANDROID__)
+#include "touch_pad.h"        /* the on-screen controls */
+#endif
 #include "video_player.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -357,6 +361,9 @@ static void *fb_thread(void *unused)
         return NULL;
     }
     SDL_RenderSetLogicalSize(ren, (int)s_fb_width, (int)s_fb_height);
+#if defined(__ANDROID__)
+    touch_pad_init();
+#endif
     s_rgb = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
     fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
             s_fb_width, s_fb_height);
@@ -374,8 +381,27 @@ static void *fb_thread(void *unused)
                 _exit(0);
             }
             xbox_InputSdlEvent(&e);           /* keys, mouse buttons, focus */
+            if (e.type == SDL_FINGERDOWN || e.type == SDL_FINGERUP ||
+                e.type == SDL_FINGERMOTION) {
+                int ww = 0, wh = 0;
+
+                /* tfinger is normalised to the window, and a port screen
+                 * works in its pixels. */
+                SDL_GetWindowSize(win, &ww, &wh);
+                if (ww > 0 && wh > 0 &&
+                    xbox_UiTouch(e.tfinger.x * (float)ww, e.tfinger.y * (float)wh,
+                                 e.type == SDL_FINGERDOWN ? 0
+                                 : e.type == SDL_FINGERUP ? 2 : 1))
+                    continue;
+#if defined(__ANDROID__)
+                touch_pad_event(&e, ren);
+#endif
+            }
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
                 int vk = sdl_to_vk(e.key.keysym.sym);
+
+                if (vk && xbox_UiKey(vk, e.type == SDL_KEYDOWN))
+                    continue;
                 /* RECOMP_KEY_TRACE: each key as it arrives, as in fb_present.c,
                  * with SDL's name for it -- tells "never reached the window"
                  * (a desktop shortcut or media key) from "arrived unmapped". */
@@ -423,10 +449,15 @@ static void *fb_thread(void *unused)
             if (hi_tex && hi_rgb) {
                 if (fresh) {
                     xbox_FramebufferApplyGamma(hi_rgb, (size_t)hi_w * hi_h);
+                    xbox_UiDraw(hi_rgb, hi_w, hi_h);
                     SDL_UpdateTexture(hi_tex, NULL, hi_rgb, (int)(hi_w * 4));
                 }
                 SDL_RenderClear(ren);
                 SDL_RenderCopy(ren, hi_tex, NULL, NULL);
+#if defined(__ANDROID__)
+                if (!xbox_UiBlocksInput())
+                    touch_pad_render(ren);
+#endif
                 SDL_RenderPresent(ren);
                 snap_trigger_poll(hi_rgb, hi_w, hi_h);
                 goto shown;
@@ -452,9 +483,14 @@ static void *fb_thread(void *unused)
                                s_fb_pitch / s_fb_width);
         }
         xbox_FramebufferApplyGamma(s_rgb, (size_t)s_fb_width * s_fb_height);
+        xbox_UiDraw(s_rgb, s_fb_width, s_fb_height);
         SDL_UpdateTexture(tex, NULL, s_rgb, (int)(s_fb_width * 4));
         SDL_RenderClear(ren);
         SDL_RenderCopy(ren, tex, NULL, NULL);
+#if defined(__ANDROID__)
+        if (!xbox_UiBlocksInput())
+            touch_pad_render(ren);
+#endif
         SDL_RenderPresent(ren);
         snap_trigger_poll(NULL, 0, 0);
 shown:

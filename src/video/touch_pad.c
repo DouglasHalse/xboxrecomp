@@ -478,6 +478,21 @@ static void release_all(void)
     s_dp_bits = 0;
 }
 
+int touch_pad_xinput(unsigned short *buttons, unsigned char *analog)
+{
+    int i;
+
+    if (!s_enabled || s_pad_present)
+        return 0;
+    /* Same bits the report carries: the D-pad, START, BACK and the stick
+     * clicks live in wButtons, A B X Y and the shoulders in the pressures. */
+    *buttons |= s_digital;
+    for (i = 0; i < 8; i++)
+        if (s_analog[i] > analog[i])
+            analog[i] = s_analog[i];
+    return 1;
+}
+
 static void touch_report(uint8_t *out)
 {
     int i;
