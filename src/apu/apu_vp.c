@@ -1303,7 +1303,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.ssl, 0, sizeof(d->vp.ssl));
     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
-    memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+    memset((void *)d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }
