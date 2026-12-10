@@ -888,6 +888,24 @@ void touch_pad_init(void)
     }
 }
 
+int touch_pad_buttons(unsigned short *buttons, unsigned char *analog)
+{
+    static const unsigned short face[4] = { 0x1000, 0x2000, 0x4000, 0x8000 };
+    int i;
+
+    if (!s_enabled || s_pad_present || !buttons)
+        return 0;
+    *buttons |= s_digital;
+    for (i = 0; i < 4; i++)
+        if (s_analog[i] >= 128)
+            *buttons |= face[i];
+    if (analog)
+        for (i = 0; i < 8; i++)
+            if (s_analog[i] > analog[i])
+                analog[i] = s_analog[i];
+    return 1;
+}
+
 int touch_pad_enabled(void)
 {
     return s_enabled && !s_pad_present;

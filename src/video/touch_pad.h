@@ -29,5 +29,12 @@ void touch_pad_render(SDL_Renderer *ren);
 /* 1 when the pad is showing. */
 int touch_pad_enabled(void);
 
+/* The pad's buttons and pressures in the shape a port screen reads them
+ * (XInput bits for A B X Y). A screen driven only by xbox_ui_buttons would
+ * otherwise never see the phone's own pad: the pad writes the emulated
+ * device's report, and the host's button hook is a different path.
+ * Returns 1 while the pad is up. */
+int touch_pad_buttons(unsigned short *buttons, unsigned char *analog);
+
 
 #endif /* XBOX_TOUCH_PAD_H */

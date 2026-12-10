@@ -12,6 +12,9 @@
 
 #include "xinput_xbox.h"
 #include "keyboard.h"
+#if defined(__ANDROID__)
+#include "../video/touch_pad.h"   /* the phone's own pad, for the hook above */
+#endif
 #include "../video/ui_overlay.h"   /* a port screen may swallow the pad buttons */
 #include "mkb_input.h"
 #include "input_map.h"
@@ -789,6 +792,25 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     DWORD r = input_get_state_impl(dwPort, pState);
 #if defined(__ANDROID__)
     pad_trace(dwPort, r);
+    /* A port screen reads the host's button hook, which never sees the
+     * phone's pad -- the pad writes the emulated device's report instead.
+     * Merge the two here, where every poll passes, and let the screen
+     * swallow the pad while it owns it. */
+    if (dwPort == 0 && pState && xbox_ui_buttons) {
+        unsigned short buttons = pState->Gamepad.wButtons;
+        unsigned char analog[8];
+        int i;
+
+        memcpy(analog, pState->Gamepad.bAnalogButtons, sizeof analog);
+        touch_pad_buttons(&buttons, analog);
+        if (xbox_ui_buttons(&buttons, analog)) {
+            pState->Gamepad.wButtons = buttons;
+            for (i = 0; i < 8; i++)
+                pState->Gamepad.bAnalogButtons[i] = analog[i];
+        } else {
+            memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
+        }
+    }
 #endif
     if (r == ERROR_SUCCESS && s_input_blocked && pState)
         memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
