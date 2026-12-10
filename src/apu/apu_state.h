@@ -428,7 +428,13 @@ typedef struct MCPXAPUVPState {
     uint8_t hrtf_submix[4];
     uint8_t submix_headroom[NUM_MIXBINS];
     float sample_buf[NUM_SAMPLES_PER_FRAME][2];
-    volatile uint8_t voice_locked[MCPX_HW_MAX_VOICES];
+    /* One bit per voice, addressed as 64-bit words: voice_lock and
+     * is_voice_locked take &voice_locked[v / 64] as a uint64_t * and set bit
+     * v % 64. Declared as bytes, those atomics were made on byte offsets 0-3,
+     * i.e. three of the four slots were unaligned -- and the LSE path in
+     * __aarch64_ldset8_acq_rel was then an unaligned 64-bit LDSET, which the
+     * CPU reports as SIGBUS (BUS_ADRALN). */
+    volatile uint64_t voice_locked[(MCPX_HW_MAX_VOICES + 63) / 64];
     volatile LONG voice_spin[MCPX_HW_MAX_VOICES];   /* see voice_spin_lock */
     uint16_t idle_trap_last;   /* the idle voice trapped last; see mcpx_apu_vp_frame */
 
