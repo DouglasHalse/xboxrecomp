@@ -4,7 +4,7 @@
  * (glue/rexglue-sdk-main/gta4-recomp/src/input/gamepad_touch_overlay.cpp): the
  * same geometry formulas, the same colours and alphas, the same hit rules, the
  * same floating sticks and dead zone, and the same rule that the overlay only
- * exists while no real controller is connected.
+ * exists while the last input was a touch on the screen.
  *
  * Differences, all of them ours:
  *   - drawn with SDL in window pixels rather than with ImGui in logical ones, so
@@ -99,7 +99,9 @@ static const float     kDeadZone = 0.12f;
 /* ---- state ------------------------------------------------------------ */
 
 static int     s_enabled;         /* the RECOMP_TOUCH_PAD switch */
-static int     s_pad_present;     /* a real controller is connected */
+static int     s_pad_present;     /* the overlay is hidden: the last input was not a touch */
+static Uint32  s_touched_ms;      /* last touch on the screen */
+static Uint32  s_pad_used_ms;     /* last input that was not a touch */
 static int     s_win_w, s_win_h;
 
 static uint8_t s_digital;
@@ -432,12 +434,9 @@ static void draw_control(SDL_Renderer *ren, SDL_Texture *disc, const control *c,
 
 /* ---- pad state -------------------------------------------------------- */
 
-static int pad_present(void)
+static int pad_attached(void)
 {
     int n, i;
-
-    if (getenv("RECOMP_TOUCH_FORCE_HIDE"))
-        return 1;   /* diagnostic: prove the hide path without unplugging a pad */
 
     /* Android SDL2 also reports the accelerometer as a joystick, and it is not
      * a controller: a controller has buttons, an accelerometer has none, so
@@ -459,6 +458,23 @@ static int pad_present(void)
             return 1;
     }
     return 0;
+}
+
+/* The overlay is for touch. It hides while the last input came from anything
+ * else -- a controller, a handheld's built-in buttons (they arrive as keys), a
+ * Bluetooth mouse -- and comes back on the next touch. Being attached is not
+ * enough: a pad plugged in once used to remove the overlay for the rest of the
+ * session, and a handheld that reports its buttons as a keyboard never removed
+ * it at all. */
+static int pad_present(void)
+{
+    if (getenv("RECOMP_TOUCH_FORCE_HIDE"))
+        return 1;   /* diagnostic: prove the hide path without unplugging a pad */
+    if (!pad_attached())
+        return 0;
+    if (s_touched_ms == 0 && s_pad_used_ms == 0)
+        return 1;   /* first frame with a pad attached: start hidden, as before */
+    return s_pad_used_ms > s_touched_ms;
 }
 
 static void set_button(int button, int on)
@@ -929,6 +945,27 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
         track_controllers();
         return;
     }
+
+    /* Which input the player last used: touch keeps the overlay, everything
+     * else removes it. */
+    switch (e->type) {
+    case SDL_FINGERDOWN:
+    case SDL_FINGERMOTION:
+        s_touched_ms = SDL_GetTicks();
+        break;
+    case SDL_KEYDOWN:
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_CONTROLLERBUTTONDOWN:
+    case SDL_CONTROLLERAXISMOTION:
+    case SDL_JOYBUTTONDOWN:
+    case SDL_JOYAXISMOTION:
+    case SDL_JOYHATMOTION:
+        s_pad_used_ms = SDL_GetTicks();
+        break;
+    default:
+        break;
+    }
+    track_controllers();
 
     /* Touches only. SDL also synthesises a mouse event per tap, in a different
      * coordinate space (2/3 of the surface on this phone), which made a press
