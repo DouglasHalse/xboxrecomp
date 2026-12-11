@@ -29,6 +29,7 @@
 #include <sched.h>
 #include <fenv.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <limits.h>
@@ -2094,7 +2095,13 @@ static int anon_map_fd(const char *name)
     if (fd >= 0) shm_unlink(shm_name);
     return fd;
 #else
+#if defined(__ANDROID__) && __ANDROID_API__ < 30
+    /* bionic only declares the wrapper from API 30; the kernel has had the
+     * syscall since 3.17, which every device running this is well past. */
+    return (int)syscall(__NR_memfd_create, name ? name : "xbox_map", 0);
+#else
     return memfd_create(name ? name : "xbox_map", 0);
+#endif
 #endif
 }
 
