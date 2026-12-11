@@ -472,19 +472,43 @@ static void *fb_thread(void *unused)
             }
         }
         idx = __atomic_load_n(&s_present_idx, __ATOMIC_ACQUIRE);
-        if (idx >= 0 && s_present[idx])
-            memcpy(s_rgb, s_present[idx], (size_t)s_fb_width * s_fb_height * 4);
-        else if (s_fb_va && s_fb_pitch) {
-            const uint8_t *src = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
-            uint32_t y;
-            for (y = 0; y < s_fb_height; y++)
-                fb_convert_row(src + (size_t)y * s_fb_pitch,
-                               s_rgb + (size_t)y * s_fb_width,
-                               s_fb_pitch / s_fb_width);
+        /* Compose straight into the texture's memory. Copying the frame into
+         * s_rgb and then handing the same bytes to SDL_UpdateTexture walked the
+         * whole image twice per frame (10 MB each at panel height, measured in
+         * docs/android/PERF.md) before every present. s_rgb is still filled
+         * when a frame dump was asked for, and when the driver gives a pitch
+         * the row copy cannot use. */
+        {
+            static int dump_armed = -1;
+            void *dst = NULL;
+            int pitch = 0;
+            uint32_t *out = s_rgb;
+            int locked = 0;
+
+            if (dump_armed < 0)
+                dump_armed = getenv("RECOMP_FB_DUMP") != NULL;
+            if (!dump_armed && SDL_LockTexture(tex, NULL, &dst, &pitch) == 0 &&
+                pitch == (int)(s_fb_width * 4)) {
+                out = (uint32_t *)dst;
+                locked = 1;
+            }
+            if (idx >= 0 && s_present[idx])
+                memcpy(out, s_present[idx], (size_t)s_fb_width * s_fb_height * 4);
+            else if (s_fb_va && s_fb_pitch) {
+                const uint8_t *src = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+                uint32_t y;
+                for (y = 0; y < s_fb_height; y++)
+                    fb_convert_row(src + (size_t)y * s_fb_pitch,
+                                   out + (size_t)y * s_fb_width,
+                                   s_fb_pitch / s_fb_width);
+            }
+            xbox_FramebufferApplyGamma(out, (size_t)s_fb_width * s_fb_height);
+            xbox_UiDraw(out, s_fb_width, s_fb_height);
+            if (locked)
+                SDL_UnlockTexture(tex);
+            else
+                SDL_UpdateTexture(tex, NULL, s_rgb, (int)(s_fb_width * 4));
         }
-        xbox_FramebufferApplyGamma(s_rgb, (size_t)s_fb_width * s_fb_height);
-        xbox_UiDraw(s_rgb, s_fb_width, s_fb_height);
-        SDL_UpdateTexture(tex, NULL, s_rgb, (int)(s_fb_width * 4));
         SDL_RenderClear(ren);
         SDL_RenderCopy(ren, tex, NULL, NULL);
 #if defined(__ANDROID__)
