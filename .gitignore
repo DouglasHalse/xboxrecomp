@@ -40,3 +40,7 @@ tools/split/output/
 
 # tools.capture output holds extracted game bytes
 cases/local/
+
+# Host test builds made by hand
+build-tap/
+build-*test*/

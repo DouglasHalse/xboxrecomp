@@ -27,6 +27,7 @@
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #include <sys/mman.h>   /* layout_take_over, before its first use */
+#endif
 
 /* TEMP DIAG: a trace file, so a hang inside init can be placed. */
 static void lay_trace(const char *what)
@@ -46,8 +47,6 @@ static void lay_trace(const char *what)
     (void)what;
 #endif
 }
-
-#endif
 
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
 #define XBE_MAGIC_OFFSET        0x0000

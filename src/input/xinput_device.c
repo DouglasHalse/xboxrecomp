@@ -21,7 +21,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__ANDROID__)
 #include <android/log.h>
+#else
+/* The desktop hosts have no logcat; the same line goes to stderr, which is
+ * where a bench run reads it. */
+#define ANDROID_LOG_INFO 4
+#define __android_log_print(prio, tag, ...) \
+    do { (void)(prio); fprintf(stderr, "%s: ", tag); \
+         fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#endif
 #include <stdio.h>
 
 /* ---- bindings: keys.ini ---------------------------------------------------
