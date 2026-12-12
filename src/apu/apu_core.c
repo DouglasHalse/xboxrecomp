@@ -1472,12 +1472,13 @@ void apu_stats_file_tick(void)
         header_checked = 1;
         fseek(f, 0, SEEK_END);
         if (ftell(f) == 0)
-            fprintf(f, "t_ms,queue,buf_frames,periods,submitted,render,trapped,"
+            fprintf(f, "t_ms,queue,buf_frames,bufs,periods,submitted,render,trapped,"
                        "held,light,silent,gap_max_ms,underruns,servo\n");
     }
-    fprintf(f, "%lld,%d,%d,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%.1f,%u,%.5f\n",
+    fprintf(f, "%lld,%d,%d,%d,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%.1f,%u,%.5f\n",
             (long long)(now / 1000), queue,
             xa2_is_active() ? xa2_get_buffer_size() : 0,
+            xa2_is_active() ? xa2_get_buffer_count() : 0,
             apu_audio_counters.periods, apu_audio_counters.submitted,
             apu_audio_counters.render, apu_audio_counters.trapped,
             apu_audio_counters.held, apu_audio_counters.light,

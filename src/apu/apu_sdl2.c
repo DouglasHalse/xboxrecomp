@@ -36,11 +36,17 @@
 #define SDLA_BUF_SAMPLES_MIN     128
 #define SDLA_BUF_SAMPLES_MAX     4096
 #define SDLA_NUM_BUFS_MIN        2
-#define SDLA_NUM_BUFS_MAX        8
+#define SDLA_NUM_BUFS_MAX        32
+/* RECOMP_AUDIO_QUEUE_MS: how much audio the queue holds, in time. A HAL that
+ * grants 256 or 1024 samples where the port asked for 512 turns a fixed buffer
+ * count into a different depth on every phone; this is the depth, and the count
+ * is what reaches it. 0 keeps the count as given. */
+#define SDLA_QUEUE_MS_MAX        500
 
 static SDL_AudioDeviceID g_dev;
 static int       g_buf_samples = SDLA_BUF_SAMPLES_DEFAULT;
 static int       g_num_bufs    = SDLA_NUM_BUFS_DEFAULT;
+static int       g_queue_ms;        /* RECOMP_AUDIO_QUEUE_MS, 0 = not set */
 static int       g_initialized;
 static int       g_audio_opened;    /* this backend brought SDL audio up */
 static int       g_frames_written;  /* periods handed to the queue */
@@ -80,6 +86,12 @@ static int env_int(const char *name, int def, int lo, int hi)
     return v;
 }
 
+static int env_named(const char *name)
+{
+    const char *e = getenv(name);
+    return e && *e;
+}
+
 static int64_t now_ms(void)
 {
     struct timespec ts;
@@ -98,6 +110,7 @@ int xa2_init(void)
                             SDLA_BUF_SAMPLES_MIN, SDLA_BUF_SAMPLES_MAX);
     g_num_bufs = env_int("RECOMP_AUDIO_BUF_COUNT", SDLA_NUM_BUFS_DEFAULT,
                          SDLA_NUM_BUFS_MIN, SDLA_NUM_BUFS_MAX);
+    g_queue_ms = env_int("RECOMP_AUDIO_QUEUE_MS", 0, 0, SDLA_QUEUE_MS_MAX);
     /* Off until it has been measured on a device: the servo changes what the
      * speakers hear, and a port should not ship that on a guess. */
     g_servo = env_int("RECOMP_AUDIO_RESAMPLE", 0, 0, 1);
@@ -147,6 +160,17 @@ int xa2_init(void)
          * fed, against marks sized for the limit, and may underrun. */
         if (g_buf_samples > SDLA_BUF_SAMPLES_MAX)
             g_buf_samples = SDLA_BUF_SAMPLES_MAX;
+    }
+
+    /* The depth in time, now that the device's own buffer size is known. An
+     * explicit RECOMP_AUDIO_BUF_COUNT wins: it is a deliberate override. */
+    if (g_queue_ms > 0 && !env_named("RECOMP_AUDIO_BUF_COUNT")) {
+        int frames = (g_queue_ms * SDLA_SAMPLE_RATE + 500) / 1000;
+        int n      = (frames + g_buf_samples - 1) / g_buf_samples;
+
+        if (n < SDLA_NUM_BUFS_MIN) n = SDLA_NUM_BUFS_MIN;
+        if (n > SDLA_NUM_BUFS_MAX) n = SDLA_NUM_BUFS_MAX;
+        g_num_bufs = n;
     }
 
     g_frames_written = 0;
