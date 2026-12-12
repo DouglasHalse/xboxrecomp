@@ -96,7 +96,7 @@ int xa2_init(void)
                          SDLA_NUM_BUFS_MIN, SDLA_NUM_BUFS_MAX);
     /* Off until it has been measured on a device: the servo changes what the
      * speakers hear, and a port should not ship that on a guess. */
-    g_servo = env_int("RECOMP_AUDIO_RESAMPLE", 0, 0, 1);
+    g_servo = env_int("RECOMP_AUDIO_RESAMPLE", 1, 0, 1);
 
     /* SDL installs SIGINT/SIGTERM handlers that only post SDL_QUIT, which
      * nothing reads in a headless run; keep the default handlers so Ctrl-C
