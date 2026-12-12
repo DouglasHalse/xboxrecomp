@@ -65,6 +65,29 @@ static int16_t   g_ext[RS_MAX_FRAMES * 2];
 static int16_t   g_rs[RS_MAX_FRAMES * 2];
 static int64_t   g_servo_logged_ms;
 
+/* Stats go to a file beside the port's own log: on Android the stderr pump
+ * only lives for the first second or two, so an audio line written to survive
+ * has to be written, not printed. */
+static FILE *g_stats;
+static void stats_line(int queued, int target, unsigned underruns)
+{
+    const char *log = getenv("RECOMP_STDERR_LOG");
+    char path[512];
+    const char *slash;
+
+    if (!log || !*log) return;
+    if (!g_stats) {
+        slash = strrchr(log, '/');
+        if (!slash) return;
+        snprintf(path, sizeof path, "%.*s/audio_stats.log", (int)(slash - log), log);
+        g_stats = fopen(path, "a");
+        if (!g_stats) return;
+        fprintf(g_stats, "queue,target,rate,underruns\n");
+    }
+    fprintf(g_stats, "%d,%d,%.5f,%u\n", queued, target, g_rate, underruns);
+    fflush(g_stats);
+}
+
 static int env_int(const char *name, int def, int lo, int hi)
 {
     const char *e = getenv(name);
@@ -231,8 +254,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
             int64_t now = now_ms();
             if (now - g_servo_logged_ms >= 5000) {
                 g_servo_logged_ms = now;
-                fprintf(stderr, "[SDL2] queue %d frames (target %d), rate %.4f, underruns %u\n",
-                        queued, target, g_rate, g_underruns);
+                stats_line(queued, target, g_underruns);
             }
         }
     }
