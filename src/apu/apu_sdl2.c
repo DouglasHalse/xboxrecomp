@@ -63,7 +63,11 @@ static double    g_phase;
 static int16_t   g_prev[2];
 static int16_t   g_ext[RS_MAX_FRAMES * 2];
 static int16_t   g_rs[RS_MAX_FRAMES * 2];
-static int64_t   g_servo_logged_ms;
+/* RECOMP_AUDIO_TARGET_FRAMES: where the servo holds the queue. 0 keeps the
+ * one-buffer target (what the port shipped); the pacer's marks were sized for
+ * the device buffer, so a target above one buffer only holds with a raised
+ * RECOMP_AUDIO_BUF_COUNT. */
+static int       g_target_frames;
 
 static int env_int(const char *name, int def, int lo, int hi)
 {
@@ -97,6 +101,8 @@ int xa2_init(void)
     /* Off until it has been measured on a device: the servo changes what the
      * speakers hear, and a port should not ship that on a guess. */
     g_servo = env_int("RECOMP_AUDIO_RESAMPLE", 0, 0, 1);
+    g_target_frames = env_int("RECOMP_AUDIO_TARGET_FRAMES", 0, 0,
+                              SDLA_BUF_SAMPLES_MAX * SDLA_NUM_BUFS_MAX);
 
     /* SDL installs SIGINT/SIGTERM handlers that only post SDL_QUIT, which
      * nothing reads in a headless run; keep the default handlers so Ctrl-C
@@ -192,11 +198,12 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     queued = (int)(SDL_GetQueuedAudioSize(g_dev) / (SDLA_CHANNELS * sizeof(int16_t)));
 
     if (g_servo == 1 && num_samples + 1 <= RS_MAX_FRAMES) {
-        /* One buffer of lead: enough to absorb a scheduling hiccup, not
-         * enough to hear as latency. The error moves the playback rate by at
-         * most 0.4%, and the rate itself slews, so the pitch never jumps. */
-        int    target = g_buf_samples;
-        double err    = (double)(queued - target) / (double)(g_buf_samples * 4);
+        /* The target is the device's own buffer unless the run asked for a
+         * deeper queue. The error moves the playback rate by at most 0.4%,
+         * and the rate itself slews, so the pitch never jumps. */
+        int    target = g_target_frames > 0 ? g_target_frames : g_buf_samples;
+        int    span   = g_buf_samples * g_num_bufs;
+        double err    = (double)(queued - target) / (double)(span > 0 ? span : 1);
         double want   = 1.0 + err * 4.0 * 0.001;
         int    total  = num_samples + 1;
         int    out    = 0;
@@ -226,15 +233,6 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
 
         samples     = g_rs;
         num_samples = out;
-
-        {
-            int64_t now = now_ms();
-            if (now - g_servo_logged_ms >= 5000) {
-                g_servo_logged_ms = now;
-                fprintf(stderr, "[SDL2] queue %d frames (target %d), rate %.4f, underruns %u\n",
-                        queued, target, g_rate, g_underruns);
-            }
-        }
     }
 
     if (num_samples <= 0) return 0;
@@ -256,6 +254,14 @@ int xa2_get_buffer_size(void)
 int xa2_get_buffer_count(void)
 {
     return g_num_bufs;
+}
+
+/* 0 while the servo is off or has not run; the rate it is resampling at
+ * otherwise. The audio stats line reports it, so a device run says whether
+ * the servo engaged at all. */
+double xa2_servo_rate(void)
+{
+    return g_servo == 1 ? g_rate : 0.0;
 }
 
 /* Samples queued and not yet pulled by the device thread. The device holds

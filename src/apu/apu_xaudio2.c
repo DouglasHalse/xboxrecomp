@@ -311,6 +311,12 @@ int xa2_get_buffer_count(void)
     return XA2_NUM_BUFS;
 }
 
+/* XAudio2 paces from its own voice queue; there is no drift servo here. */
+double xa2_servo_rate(void)
+{
+    return 0.0;
+}
+
 /* Samples handed over and not yet played: the buffers the voice still
  * holds plus what is staged in the next one. Also the underrun detector:
  * the voice running dry after audio has started is one underrun, counted

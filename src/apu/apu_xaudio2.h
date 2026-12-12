@@ -32,6 +32,10 @@ int xa2_get_buffer_size(void);
 /* Number of device buffers the voice may hold. */
 int xa2_get_buffer_count(void);
 
+/* The rate the drift servo is resampling at, 0 while it is off or the backend
+ * has no servo. Reported by the audio stats line. */
+double xa2_servo_rate(void);
+
 /* Samples handed over and not yet played (queued buffers plus the partly
  * filled one). Also counts underruns: see xa2_underruns. */
 int xa2_queued_samples(void);
