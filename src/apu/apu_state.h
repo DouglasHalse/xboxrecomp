@@ -621,3 +621,28 @@ typedef struct {
     unsigned fe_trapped_frames; /* frames that found FECTL trapped */
 } ApuIrqStats;
 extern ApuIrqStats apu_irq_stats;
+
+/* What each frame thread pass did, and what reached the device: the audio
+ * report's numbers. A trapped or held frame that still emits costs silence; a
+ * pass with no emit is a hole in the queue, so trapped/held climbing while
+ * submitted stands still is the shape that fix exists for. */
+typedef struct {
+    unsigned long render, trapped, held, light, silent;
+    unsigned long periods;      /* 256-sample periods built */
+    unsigned long submitted;    /* periods handed to a device */
+    double        gap_max_ms;   /* worst gap between submissions, per report */
+    int64_t       last_submit_us;
+} ApuAudioCounters;
+extern ApuAudioCounters apu_audio_counters;
+
+/* One pass of the frame thread: classify the frame, render it, fill it or
+ * leave it out, and charge the pacer. Split out of the thread so a host test
+ * can drive it with its own clock. Returns the frame kind. */
+int mcpx_apu_frame_pass(MCPXAPUState *d, int64_t now_us);
+
+/* RECOMP_APU_TRAP_SILENCE: emit the frame the front end did not render. */
+int apu_trap_silence_on(void);
+
+/* Append one line to audio_stats.log beside RECOMP_STDERR_LOG, at most every
+ * five seconds; nothing when the port set no log path. */
+void apu_stats_file_tick(void);

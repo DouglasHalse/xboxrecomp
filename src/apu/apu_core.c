@@ -50,6 +50,88 @@ uint64_t g_dbg_muted_voices[4] = { 0 };
 volatile int g_audio_muted = 0;  /* 0 = audio enabled */
 
 /* ============================================================
+ * The audio report's numbers
+ *
+ * Counted by the frame thread, written to audio_stats.log beside the port's
+ * own log (apu_stats_file_tick). A trapped or held frame that still emits
+ * costs silence; one that does not is a hole in the device queue, so
+ * `trapped`/`held` climbing while `submitted` stands still is the shape of
+ * the defect the fill exists for.
+ * ============================================================ */
+
+ApuAudioCounters apu_audio_counters;
+
+/* Time between two periods actually handed to a device. A period dropped
+ * because the device stopped consuming is not one: it never reached the
+ * device, and counting it would hide the stall it exists to show. */
+static void apu_note_submit(void)
+{
+    int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+
+    if (apu_audio_counters.last_submit_us) {
+        double gap_ms = (now - apu_audio_counters.last_submit_us) / 1000.0;
+        if (gap_ms > apu_audio_counters.gap_max_ms)
+            apu_audio_counters.gap_max_ms = gap_ms;
+    }
+    apu_audio_counters.last_submit_us = now;
+    apu_audio_counters.submitted++;
+}
+
+/* RECOMP_AUDIO_FAULT=deficit:N   hand the device 256-N samples a period, a
+ *                                producer that is N/256 short (the phone's
+ *                                steady-deficit report, reproduced on a bench
+ * RECOMP_AUDIO_FAULT=stall:MS    the device stops consuming for MS out of
+ *                                every 4*MS, a suspended sink
+ * Read once; inert without the variable, so a shipping build carries no cost
+ * worth measuring and a device run can reproduce a symptom without a rebuild. */
+static struct {
+    int on, deficit, stall_ms;
+    int64_t t0_us;
+} g_fault;
+
+static void apu_fault_init(void)
+{
+    static int done;
+    const char *e;
+
+    if (done)
+        return;
+    done = 1;
+    e = getenv("RECOMP_AUDIO_FAULT");
+    if (!e || !*e)
+        return;
+    g_fault.t0_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    if (!strncmp(e, "deficit:", 8)) {
+        g_fault.deficit = atoi(e + 8);
+        if (g_fault.deficit < 0) g_fault.deficit = 0;
+        if (g_fault.deficit > NUM_SAMPLES_PER_FRAME * 8) g_fault.deficit = NUM_SAMPLES_PER_FRAME * 8;
+    } else if (!strncmp(e, "stall:", 6)) {
+        g_fault.stall_ms = atoi(e + 6);
+        if (g_fault.stall_ms < 0) g_fault.stall_ms = 0;
+    } else {
+        return;
+    }
+    g_fault.on = 1;
+    fprintf(stderr, "[APU] fault injector %s on\n", e);
+}
+
+/* Samples this period keeps; 0 while the device is stalled. */
+static int apu_fault_samples(int n)
+{
+    int64_t t;
+
+    if (!g_fault.on)
+        return n;
+    if (g_fault.stall_ms && g_fault.t0_us) {
+        t = (qemu_clock_get_us(QEMU_CLOCK_REALTIME) - g_fault.t0_us) / 1000;
+        if (t % (4 * (int64_t)g_fault.stall_ms) < g_fault.stall_ms)
+            return 0;
+    }
+    return n - g_fault.deficit;
+}
+
+
+/* ============================================================
  * Debug frame markers (minimal stubs)
  * ============================================================ */
 
@@ -171,6 +253,19 @@ int apu_env_on(const char *name)
 {
     const char *e = getenv(name);
     return e && *e && *e != '0';
+}
+
+/* RECOMP_APU_TRAP_SILENCE: a frame the front end did not render still hands
+ * the device its samples instead of leaving a hole in the queue. Off by
+ * default: the holes it removes were measured on another title before
+ * (apu_core's trap branch), and whether filling them helps here is a device
+ * question that the stats columns answer, not this switch. */
+int apu_trap_silence_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = apu_env_on("RECOMP_APU_TRAP_SILENCE");
+    return on;
 }
 
 /* RECOMP_APU_TRACE register lines, read once: every MMIO access tests it. */
@@ -896,6 +991,9 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         return;
     }
 
+    apu_audio_counters.periods++;
+    apu_fault_init();
+
     memcpy(period, d->monitor.frame_buf, sizeof(period));
     /* The VP monitor point accumulates into frame_buf, so the next period
      * has to start from silence. */
@@ -926,15 +1024,20 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
 
     if (xa2_is_active()) {
         if (!d->pace_stalled) {
+            int n = apu_fault_samples(MIXER_FRAME_SAMPLES);
             int q = hs_poll();
-            hs_submit(MIXER_FRAME_SAMPLES,
-                      xa2_submit_samples((const int16_t *)period,
-                                         MIXER_FRAME_SAMPLES), q);
+            if (n > 0) {
+                apu_note_submit();
+                hs_submit(n,
+                          xa2_submit_samples((const int16_t *)period, n), q);
+            }
         }
         return;
     }
-    if (g_waveout.initialized)
+    if (g_waveout.initialized) {
+        apu_note_submit();
         waveout_submit(d, (const int16_t (*)[2])period);
+    }
 }
 
 /* ============================================================
@@ -1192,11 +1295,47 @@ static void se_frame(MCPXAPUState *d)
  * tone keep running, and is not held again until the VP has rendered. */
 #define APU_SEQ_HOLD_US 5000
 
+/* RECOMP_APU_FORCE_TRAP=LEN_MS:PERIOD_MS forces a front-end trap window so a
+ * run can measure what a trap costs without waiting for the title to produce
+ * one: LEN_MS of every PERIOD_MS classifies as trapped. Inert when unset. */
+static struct {
+    int on, len_ms, period_ms;
+    int64_t t0_us;
+} g_force_trap;
+
+static int apu_force_trap(int64_t now_us)
+{
+    static int done;
+    int64_t t;
+
+    if (!g_force_trap.on && !done) {
+        const char *e = getenv("RECOMP_APU_FORCE_TRAP");
+        done = 1;
+        if (e && *e) {
+            int len = 0, per = 0;
+            if (sscanf(e, "%d:%d", &len, &per) == 2 && len > 0 && per >= len) {
+                g_force_trap.len_ms = len;
+                g_force_trap.period_ms = per;
+                g_force_trap.t0_us = now_us;
+                g_force_trap.on = 1;
+                fprintf(stderr, "[APU] forced trap %d ms of every %d ms\n", len, per);
+            }
+        }
+    }
+    if (!g_force_trap.on)
+        return 0;
+    t = (now_us - g_force_trap.t0_us) / 1000;
+    return t % g_force_trap.period_ms < g_force_trap.len_ms;
+}
+
 int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
 {
     int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
                             NV_PAPU_SECTL_XCNTMODE);
     uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+
+    if (apu_force_trap(now_us))
+        return APU_FRAME_TRAPPED;
 
     if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF) {
         if (!d->seq_ran || g_test_tone.active)
@@ -1289,6 +1428,142 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
     g->full0 = d->pace_full_asks;
 }
 
+/* Audio stats, once every five seconds, into audio_stats.log beside the port's
+ * own log. On Android the port's stderr pump stops a second or two into a
+ * session, so a line that has to survive a run is written to a file, not
+ * printed. Frame counts are cumulative; gap_max_ms is the worst submission gap
+ * since the previous line. Works whether or not the drift servo runs: these
+ * are the frame thread's own numbers. */
+void apu_stats_file_tick(void)
+{
+    static int64_t next_us;
+    static int header_checked;
+    int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+    const char *log, *slash, *bslash;
+    char path[512], sep;
+    FILE *f;
+    int queue;
+
+    if (now < next_us)
+        return;
+    next_us = now + 5000000;
+
+    log = getenv("RECOMP_STDERR_LOG");
+    if (!log || !*log)
+        return;
+    slash = strrchr(log, '/');
+    bslash = strrchr(log, '\\');
+    if (bslash && (!slash || bslash > slash)) {
+        slash = bslash;
+        sep = '\\';
+    } else if (slash) {
+        sep = '/';
+    } else {
+        return;
+    }
+    snprintf(path, sizeof path, "%.*s%caudio_stats.log",
+             (int)(slash - log), log, sep);
+
+    queue = xa2_is_active() ? xa2_queued_samples() : -1;
+    f = fopen(path, "a");
+    if (!f)
+        return;
+    if (!header_checked) {
+        header_checked = 1;
+        fseek(f, 0, SEEK_END);
+        if (ftell(f) == 0)
+            fprintf(f, "t_ms,queue,buf_frames,periods,submitted,render,trapped,"
+                       "held,light,silent,gap_max_ms,underruns,servo\n");
+    }
+    fprintf(f, "%lld,%d,%d,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%.1f,%u,%.5f\n",
+            (long long)(now / 1000), queue,
+            xa2_is_active() ? xa2_get_buffer_size() : 0,
+            apu_audio_counters.periods, apu_audio_counters.submitted,
+            apu_audio_counters.render, apu_audio_counters.trapped,
+            apu_audio_counters.held, apu_audio_counters.light,
+            apu_audio_counters.silent, apu_audio_counters.gap_max_ms,
+            xa2_underruns(), xa2_servo_rate());
+    fclose(f);
+    apu_audio_counters.gap_max_ms = 0.0;
+}
+
+/* A frame the front end did not render still costs the device its samples.
+ *
+ * Hardware's DAC is fed whatever the MCPX is doing: a voice that went idle
+ * under FETFORCE1, or a sequencer between DirectSound's SSL stop and its
+ * restart, holds the guest's audio for a moment, not the device's feed. This
+ * port pushes straight to the device queue, so a frame with no emit is a hole
+ * the device hears. xemu is spared the same hole by its ring buffer: the
+ * device pulls from guest memory and keeps what is already paced into it.
+ *
+ * The fill takes the same path a rendered frame takes -- the frame counter,
+ * the 8-frame period gate and the pacer's credit -- so a trap costs samples
+ * instead of time. The period is built from a zero frame_buf: the guest wrote
+ * nothing this frame, while the port's own mixer still mixes into it.
+ *
+ * Off unless RECOMP_APU_TRAP_SILENCE. The holes it removes were measured
+ * before (one per trapped frame, four or five in a row when the routine
+ * cleared the trap from a DPC), and whether filling them is an improvement or
+ * just a different artifact is a question for a run with audio_stats.log. */
+static void apu_emit_frame(MCPXAPUState *d)
+{
+    mcpx_apu_monitor_frame(d);
+    d->ep_frame_div++;
+}
+
+int mcpx_apu_frame_pass(MCPXAPUState *d, int64_t now_us)
+{
+    int kind = mcpx_apu_frame_kind(d, now_us);
+    bool fe_trapped = kind == APU_FRAME_TRAPPED;
+    bool seq_held = kind == APU_FRAME_HELD;
+    int div0 = d->ep_frame_div;
+
+    hs_trap(fe_trapped || seq_held);
+
+    if (kind == APU_FRAME_RENDER) {
+        /* Full pipeline: VP voices → DSP → monitor → device */
+        apu_audio_counters.render++;
+        se_frame(d);
+    } else if (fe_trapped) {
+        /* The title has the APU on, but the front end is trapped (a voice
+         * went idle under FETFORCE1) and stays so until DirectSound's service
+         * routine clears FECTL, or the title halted it. The interrupt is
+         * delivered after this pass; the wait for the clear is the thread's. */
+        apu_audio_counters.trapped++;
+        apu_irq_stats.fe_trapped_frames++;
+        if (apu_trap_silence_on()) {
+            apu_emit_frame(d);
+            apu_audio_counters.silent++;
+        }
+    } else if (seq_held) {
+        /* The sequencer is stopped for the moment (DirectSound's SSL service
+         * routine; mcpx_apu_frame_kind). Same treatment as a trapped front
+         * end, and the wait is the thread's too. */
+        apu_audio_counters.held++;
+        if (apu_trap_silence_on()) {
+            apu_emit_frame(d);
+            apu_audio_counters.silent++;
+        }
+    } else {
+        /* Lightweight: just the monitor frame (test tone + software mixer) */
+        apu_audio_counters.light++;
+        apu_emit_frame(d);
+    }
+
+    /* The frame's credit is charged once it has been emitted, not per ask: a
+     * pass that emits nothing (a trap without the fill) must not spend the
+     * queue's lead, which is what pace_step's own note says about charging
+     * the period rather than the ask. */
+    if (d->ep_frame_div != div0) {
+        if (d->pace_frames)
+            mcpx_apu_pace_frame_rendered(d, div0);
+        else if (div0 % 8 == 0)
+            mcpx_apu_pace_rendered(d);
+    }
+
+    return kind;
+}
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
@@ -1325,49 +1600,15 @@ static void *mcpx_apu_frame_thread(void *arg)
          * sub_002F805E polling the same doorbell it was acked on at init. */
         mcpx_apu_dsp_ack_poll(d);
 
-        int kind = mcpx_apu_frame_kind(d, qemu_clock_get_us(QEMU_CLOCK_REALTIME));
+        int kind = mcpx_apu_frame_pass(d, pass_us);
         bool fe_trapped = kind == APU_FRAME_TRAPPED;
         bool seq_held = kind == APU_FRAME_HELD;
 
-        hs_trap(fe_trapped || seq_held);
         gap.trapped += fe_trapped;
         gap.held += seq_held;
 
-        if (kind == APU_FRAME_RENDER) {
-            /* Full pipeline: VP voices → DSP → monitor → waveOut */
-            se_frame(d);
-        } else if (fe_trapped) {
-            /* The title has the APU on, but the front end is trapped (a voice
-             * went idle under FETFORCE1) and stays so until DirectSound's
-             * service routine clears FECTL, or the title halted it. No frame
-             * is produced meanwhile, as in xemu, which waits and re-checks:
-             * the device queue holds what is already paced into it. The
-             * software mixer pauses with it; the test tone keeps the branch
-             * below. This used to fall through to
-             * the lightweight branch, which advances the frame counter and
-             * hands the device a period with this frame's 32 samples silent:
-             * one hole per trapped frame, four or five in a row when the
-             * routine cleared the trap from a DPC (32-160 samples of digital
-             * zero in streamed music every few seconds). The interrupt is
-             * delivered below; the wait is after it. */
-            apu_irq_stats.fe_trapped_frames++;
-        } else if (seq_held) {
-            /* The sequencer is stopped for the moment (DirectSound's SSL
-             * service routine; mcpx_apu_frame_kind): no frame, as for a
-             * trapped front end. The wait is below. */
-        } else {
-            /* Lightweight: just monitor frame (test tone + software mixer) */
-            mcpx_apu_monitor_frame(d);
-            d->ep_frame_div++;
-        }
-
-        if (d->ep_frame_div != div0) {
+        if (d->ep_frame_div != div0)
             apu_frame_gap_check(d, &gap, pass_us);
-            if (d->pace_frames)
-                mcpx_apu_pace_frame_rendered(d, div0);
-            else if (div0 % 8 == 0)
-                mcpx_apu_pace_rendered(d);
-        }
 
         /* The SSL tick: the sequencer's periodic sample-limit interrupt.
          *
@@ -1401,6 +1642,7 @@ static void *mcpx_apu_frame_thread(void *arg)
         }
         apu_deliver_irq(d);
         apu_irq_stats_line();
+        apu_stats_file_tick();
 
         /* Let the guest in once per frame.
          *
