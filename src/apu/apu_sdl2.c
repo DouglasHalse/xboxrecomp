@@ -49,6 +49,22 @@ static uint64_t  g_samples_queued;  /* samples handed to the queue, ever */
 static int       g_dry;
 static int64_t   g_underrun_logged_ms;
 
+/* Drift servo (RECOMP_AUDIO_RESAMPLE=1). The game's APU runs on the emulated
+ * clock and is frame-locked; the device runs on its own crystal. Nothing else
+ * in the path reconciles the two: a device faster by 100 ppm empties the queue
+ * every few minutes (a crackle each time), a slower one rides the high mark and
+ * holds the extra latency forever. This resamples by a fraction of a percent,
+ * steered by how far the queue sits from the target, which is the only way to
+ * remove the difference without a click. */
+#define RS_MAX_FRAMES 8192
+static int       g_servo = -1;
+static double    g_rate = 1.0;
+static double    g_phase;
+static int16_t   g_prev[2];
+static int16_t   g_ext[RS_MAX_FRAMES * 2];
+static int16_t   g_rs[RS_MAX_FRAMES * 2];
+static int64_t   g_servo_logged_ms;
+
 static int env_int(const char *name, int def, int lo, int hi)
 {
     const char *e = getenv(name);
@@ -78,6 +94,9 @@ int xa2_init(void)
                             SDLA_BUF_SAMPLES_MIN, SDLA_BUF_SAMPLES_MAX);
     g_num_bufs = env_int("RECOMP_AUDIO_BUF_COUNT", SDLA_NUM_BUFS_DEFAULT,
                          SDLA_NUM_BUFS_MIN, SDLA_NUM_BUFS_MAX);
+    /* Off until it has been measured on a device: the servo changes what the
+     * speakers hear, and a port should not ship that on a guess. */
+    g_servo = env_int("RECOMP_AUDIO_RESAMPLE", 0, 0, 1);
 
     /* SDL installs SIGINT/SIGTERM handlers that only post SDL_QUIT, which
      * nothing reads in a headless run; keep the default handlers so Ctrl-C
@@ -166,7 +185,59 @@ int xa2_is_active(void)
  * unbounded and pacing by queue depth holds it at the marks. */
 int xa2_submit_samples(const int16_t *samples, int num_samples)
 {
+    int queued;
+
     if (!g_initialized || !g_dev || num_samples <= 0) return 0;
+
+    queued = (int)(SDL_GetQueuedAudioSize(g_dev) / (SDLA_CHANNELS * sizeof(int16_t)));
+
+    if (g_servo == 1 && num_samples + 1 <= RS_MAX_FRAMES) {
+        /* One buffer of lead: enough to absorb a scheduling hiccup, not
+         * enough to hear as latency. The error moves the playback rate by at
+         * most 0.4%, and the rate itself slews, so the pitch never jumps. */
+        int    target = g_buf_samples;
+        double err    = (double)(queued - target) / (double)(g_buf_samples * 4);
+        double want   = 1.0 + err * 4.0 * 0.001;
+        int    total  = num_samples + 1;
+        int    out    = 0;
+        double p;
+
+        if (want < 0.996) want = 0.996;
+        if (want > 1.004) want = 1.004;
+        g_rate += (want - g_rate) * 0.05;
+
+        g_ext[0] = g_prev[0];
+        g_ext[1] = g_prev[1];
+        memcpy(g_ext + 2, samples, (size_t)num_samples * SDLA_CHANNELS * sizeof(int16_t));
+
+        p = g_phase;
+        while (p < total - 1 && out < RS_MAX_FRAMES) {
+            int    i = (int)p;
+            double f = p - i;
+            g_rs[out * 2]     = (int16_t)(g_ext[i * 2]     * (1.0 - f) + g_ext[i * 2 + 2] * f);
+            g_rs[out * 2 + 1] = (int16_t)(g_ext[i * 2 + 1] * (1.0 - f) + g_ext[i * 2 + 3] * f);
+            out++;
+            p += g_rate;
+        }
+        g_phase = p - (total - 1);
+        if (g_phase < 0.0 || g_phase >= 1.0) g_phase = 0.0;
+        g_prev[0] = samples[(num_samples - 1) * 2];
+        g_prev[1] = samples[(num_samples - 1) * 2 + 1];
+
+        samples     = g_rs;
+        num_samples = out;
+
+        {
+            int64_t now = now_ms();
+            if (now - g_servo_logged_ms >= 5000) {
+                g_servo_logged_ms = now;
+                fprintf(stderr, "[SDL2] queue %d frames (target %d), rate %.4f, underruns %u\n",
+                        queued, target, g_rate, g_underruns);
+            }
+        }
+    }
+
+    if (num_samples <= 0) return 0;
     if (SDL_QueueAudio(g_dev, samples,
                        (Uint32)num_samples * SDLA_CHANNELS * sizeof(int16_t)) != 0) {
         fprintf(stderr, "[SDL2] SDL_QueueAudio failed: %s\n", SDL_GetError());
