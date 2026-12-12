@@ -373,6 +373,8 @@ static void *fb_thread(void *unused)
         int idx;
 
         while (SDL_PollEvent(&e)) {
+            int ui_ate_touch = 0;
+
             if (e.type == SDL_QUIT) {
                 /* Window close, and SDL turns SIGINT/SIGTERM into this too.
                  * Closing only the window left the game running and the
@@ -392,20 +394,16 @@ static void *fb_thread(void *unused)
                     xbox_UiTouch(e.tfinger.x * (float)ww, e.tfinger.y * (float)wh,
                                  e.type == SDL_FINGERDOWN ? 0
                                  : e.type == SDL_FINGERUP ? 2 : 1))
-                    continue;
-#if defined(__ANDROID__)
-                touch_pad_event(&e, ren);
-#endif
+                    ui_ate_touch = 1;
             }
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
                 int vk = sdl_to_vk(e.key.keysym.sym);
 
-                if (vk && xbox_UiKey(vk, e.type == SDL_KEYDOWN))
-                    continue;
-                /* RECOMP_KEY_TRACE: each key as it arrives, as in fb_present.c,
-                 * with SDL's name for it -- tells "never reached the window"
-                 * (a desktop shortcut or media key) from "arrived unmapped". */
-                {
+                if (!(vk && xbox_UiKey(vk, e.type == SDL_KEYDOWN))) {
+                    /* RECOMP_KEY_TRACE: each key as it arrives, as in
+                     * fb_present.c, with SDL's name for it -- tells "never
+                     * reached the window" (a desktop shortcut or media key)
+                     * from "arrived unmapped". */
                     static int trace = -1, n;
                     if (trace < 0)
                         trace = getenv("RECOMP_KEY_TRACE") != NULL;
@@ -422,6 +420,15 @@ static void *fb_thread(void *unused)
                        e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                 fprintf(stderr, "[FBWIN] focus gained\n");
             }
+#if defined(__ANDROID__)
+            /* Every event, not only the fingers: the pad in AUTO decides by
+             * which input the player used last, and with a controller in hand
+             * that is the controller's events, which never came this way. A
+             * touch a port screen has taken is still left out, so a tap on one
+             * of its buttons cannot grab a stick. */
+            if (!ui_ate_touch)
+                touch_pad_event(&e, ren);
+#endif
         }
         if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED)) {
             int cw, ch;

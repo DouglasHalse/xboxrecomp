@@ -18,6 +18,7 @@
  *     (down+left) are reachable with one thumb, as on the console pad.
  */
 #include "touch_pad.h"
+#include "touch_pad_policy.h"
 
 #if defined(__ANDROID__)
 
@@ -95,13 +96,17 @@ typedef struct {
 
 static const SDL_Color kLabel = { LABEL_R, LABEL_G, LABEL_B, LABEL_A };
 static const float     kDeadZone = 0.12f;
+/* An axis move smaller than this is a resting stick, not the player using it. */
+#define kUseAxis 8000
 
 /* ---- state ------------------------------------------------------------ */
 
-static int     s_enabled;         /* the RECOMP_TOUCH_PAD switch */
+static int     s_enabled;         /* the pad is installed: it may draw and report */
+static int     s_mode = TOUCH_PAD_AUTO;  /* RECOMP_TOUCH_PAD: off, on or auto */
 static int     s_pad_present;     /* the overlay is hidden: the last input was not a touch */
 static Uint32  s_touched_ms;      /* last touch on the screen */
 static Uint32  s_pad_used_ms;     /* last input that was not a touch */
+static const char *const kModeName[] = { "off", "on", "auto" };
 static int     s_win_w, s_win_h;
 
 static uint8_t s_digital;
@@ -460,21 +465,17 @@ static int pad_attached(void)
     return 0;
 }
 
-/* The overlay is for touch. It hides while the last input came from anything
- * else -- a controller, a handheld's built-in buttons (they arrive as keys), a
- * Bluetooth mouse -- and comes back on the next touch. Being attached is not
- * enough: a pad plugged in once used to remove the overlay for the rest of the
- * session, and a handheld that reports its buttons as a keyboard never removed
- * it at all. */
+/* The overlay is for touch. In AUTO it hides while the last input came from
+ * anything else -- a controller, a handheld's built-in buttons (they arrive as
+ * keys), a Bluetooth mouse -- and comes back on the next touch. Being attached
+ * is not enough: a pad plugged in once used to remove the overlay for the rest
+ * of the session, and a handheld that reports its buttons as a keyboard never
+ * removed it at all. ON ignores all of that, OFF is OFF. */
 static int pad_present(void)
 {
-    if (getenv("RECOMP_TOUCH_FORCE_HIDE"))
+    if (s_mode == TOUCH_PAD_AUTO && getenv("RECOMP_TOUCH_FORCE_HIDE"))
         return 1;   /* diagnostic: prove the hide path without unplugging a pad */
-    if (!pad_attached())
-        return 0;
-    if (s_touched_ms == 0 && s_pad_used_ms == 0)
-        return 1;   /* first frame with a pad attached: start hidden, as before */
-    return s_pad_used_ms > s_touched_ms;
+    return touch_pad_hidden(s_mode, pad_attached(), s_touched_ms, s_pad_used_ms);
 }
 
 static void set_button(int button, int on)
@@ -873,19 +874,20 @@ static void track_controllers(void)
 
 /* ---- public ----------------------------------------------------------- */
 
-void touch_pad_init(void)
+/* Install the pad once: the joystick subsystem it reads controllers from, the
+ * hook into the pad report, and the trace that says what was found. Reached
+ * from touch_pad_init, and again if a live mode change turns the pad back on. */
+static void touch_pad_start(void)
 {
-    const char *env = getenv("RECOMP_TOUCH_PAD");
-
-    if (env && (env[0] == '0' || env[0] == 'n' || env[0] == 'N'))
+    if (s_enabled)
         return;
     /* The accelerometer must not count as a controller: on a phone that has one
      * it would hide the pad forever. */
     SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
     if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
         TLOG("SDL joystick init failed: %s", SDL_GetError());
-    s_pad_present = pad_present();
     s_enabled = 1;
+    s_pad_present = pad_present();
     xbox_pad_override = touch_report;
     {
         int n = SDL_NumJoysticks(), i;
@@ -899,9 +901,49 @@ void touch_pad_init(void)
             if (j)
                 SDL_JoystickClose(j);
         }
-        TLOG("on-screen controls ready (%d joystick(s), controller %s)", n,
-             s_pad_present ? "connected: pad hidden" : "absent: pad shown");
+        TLOG("on-screen controls ready (%s: %d joystick(s), controller %s, pad %s)",
+             kModeName[s_mode], n, pad_attached() ? "attached" : "absent",
+             s_pad_present ? "hidden" : "shown");
     }
+}
+
+void touch_pad_init(void)
+{
+    s_mode = touch_pad_mode_of(getenv("RECOMP_TOUCH_PAD"));
+    if (s_mode == TOUCH_PAD_OFF) {
+        TLOG("on-screen controls off");
+        return;
+    }
+    touch_pad_start();
+}
+
+void touch_pad_set_mode(int mode)
+{
+    if (mode < TOUCH_PAD_OFF || mode > TOUCH_PAD_AUTO)
+        mode = TOUCH_PAD_AUTO;
+    if (mode == s_mode)
+        return;
+    s_mode = mode;
+    if (mode != TOUCH_PAD_OFF)
+        touch_pad_start();
+    /* A mode change is a visibility change, and the row that made it is on
+     * screen: settle it here rather than at the next input event. */
+    {
+        int present = pad_present();
+
+        if (present != s_pad_present) {
+            s_pad_present = present;
+            if (present)
+                release_all();
+        }
+    }
+    TLOG("on-screen controls %s: pad %s", kModeName[s_mode],
+         (s_enabled && !s_pad_present) ? "shown" : "hidden");
+}
+
+int touch_pad_mode(void)
+{
+    return s_mode;
 }
 
 int touch_pad_buttons(unsigned short *buttons, unsigned char *analog)
@@ -931,7 +973,7 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
 {
     control ctrl[CONTROL_COUNT];
     float px, py;
-    int index;
+    int index, dirty = 0;
 
     if (!s_enabled || !ren)
         return;
@@ -947,25 +989,50 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
     }
 
     /* Which input the player last used: touch keeps the overlay, everything
-     * else removes it. */
+     * else removes it. A stick that is only resting jitters by a few counts and
+     * is not use, so an axis has to move a quarter of its travel to count. */
     switch (e->type) {
     case SDL_FINGERDOWN:
     case SDL_FINGERMOTION:
         s_touched_ms = SDL_GetTicks();
+        dirty = 1;
+        break;
+    case SDL_CONTROLLERAXISMOTION:
+        if (e->caxis.value > -kUseAxis && e->caxis.value < kUseAxis)
+            break;
+        s_pad_used_ms = SDL_GetTicks();
+        dirty = 1;
+        break;
+    case SDL_JOYAXISMOTION:
+        if (e->jaxis.value > -kUseAxis && e->jaxis.value < kUseAxis)
+            break;
+        s_pad_used_ms = SDL_GetTicks();
+        dirty = 1;
         break;
     case SDL_KEYDOWN:
-    case SDL_MOUSEBUTTONDOWN:
     case SDL_CONTROLLERBUTTONDOWN:
-    case SDL_CONTROLLERAXISMOTION:
     case SDL_JOYBUTTONDOWN:
-    case SDL_JOYAXISMOTION:
     case SDL_JOYHATMOTION:
         s_pad_used_ms = SDL_GetTicks();
+        dirty = 1;
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+        /* Android synthesises one of these per tap, so the finger above already
+         * counted it; counting it again would take the pad away on the very
+         * touch that brought it back. */
+        if (e->button.which == SDL_TOUCH_MOUSEID)
+            break;
+        s_pad_used_ms = SDL_GetTicks();
+        dirty = 1;
         break;
     default:
         break;
     }
-    track_controllers();
+    /* Only an input that moved the rule re-reads the controller: the presenter
+     * hands over every event, and most of them (a finger dragged across the
+     * glass, a window event) cannot change which input came last. */
+    if (dirty)
+        track_controllers();
 
     /* Touches only. SDL also synthesises a mouse event per tap, in a different
      * coordinate space (2/3 of the surface on this phone), which made a press

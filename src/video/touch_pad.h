@@ -7,6 +7,12 @@
  * left analog stick, the D-pad beside it, and the shoulder/trigger/stick-click
  * cluster on the right.
  *
+ * RECOMP_TOUCH_PAD picks when it is there, and it is a live choice:
+ *   off  -- never drawn and never reported
+ *   on   -- always drawn, even while a controller is attached and in use
+ *   auto -- drawn while the last input was a touch on the screen (default):
+ *           a controller that gets used takes it away, a touch brings it back
+ *
  * Only built for Android (see src/video/CMakeLists.txt): the drawing needs the
  * SDL renderer the Android presenter owns.
  */
@@ -15,12 +21,22 @@
 
 #include <SDL2/SDL.h>
 
-/* Install the pad and hook it into the pad report. RECOMP_TOUCH_PAD=0 turns it
- * off; on Android it is on by default. Safe to call once, from the thread that
- * owns the window. */
+/* The modes, in the order touch_pad_set_mode takes them. */
+#define TOUCH_PAD_OFF   0
+#define TOUCH_PAD_ON    1
+#define TOUCH_PAD_AUTO  2
+
+/* Install the pad and hook it into the pad report, with the mode RECOMP_TOUCH_PAD
+ * names. Safe to call once, from the thread that owns the window. */
 void touch_pad_init(void);
 
-/* Feed window input events (call for every event the presenter polls). */
+/* Change the mode while the game runs, as the options screen does. Finishes the
+ * change itself: the pad is gone, or on screen, when this returns. */
+void touch_pad_set_mode(int mode);
+int  touch_pad_mode(void);
+
+/* Feed window input events, every one the presenter polls: the AUTO rule needs
+ * to see the controller's events as much as the fingers'. */
 void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren);
 
 /* Draw the pad over the current frame, before the present. */
