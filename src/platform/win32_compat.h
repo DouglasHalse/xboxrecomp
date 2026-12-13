@@ -142,6 +142,13 @@ BOOL  DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc,
 HANDLE      w32_open_handle(int fd, const char *host_path);
 int         w32_handle_fd(HANDLE h);
 const char *w32_handle_path(HANDLE h);
+/* A handle on a file (kind 1) or directory (kind 2) inside the mounted disc
+ * image: its byte offset and size in the image, its directory node, and a
+ * per-handle position. w32_handle_iso returns the kind, 0 = a host file. */
+void        w32_handle_set_iso(HANDLE h, int kind, unsigned long long off,
+                               unsigned long long size, int node);
+int         w32_handle_iso(HANDLE h, unsigned long long *off, unsigned long long *size,
+                           int *node, unsigned long long **pos);
 /* After a rename: later path-based operations on h follow the file. */
 void        w32_handle_set_path(HANDLE h, const char *host_path);
 /* Raise the soft RLIMIT_NOFILE as far as the host allows; see the .c. */
@@ -477,7 +484,7 @@ VOID RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args)
  * 
  * Note: GCC needs correct struct. This is from nxdk
  * */
-#if defined(__linux__) || defined(__EMSCRIPTEN__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__EMSCRIPTEN__)
 typedef struct _EXCEPTION_POINTERS
 {
     PEXCEPTION_RECORD ExceptionRecord;

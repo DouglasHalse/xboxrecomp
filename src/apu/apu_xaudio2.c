@@ -297,6 +297,25 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
 
         g_xa2_next_buf = (idx + 1) % XA2_RING;
         g_xa2_frames_written++;
+        {
+            /* RECOMP_AUDIO_STATS=1: once a second, samples submitted (must
+             * be the output rate: the audio clock) and underruns so far. */
+            static int on = -1;
+            static ULONGLONG t0;
+            static unsigned long smp, under0;
+            ULONGLONG now = GetTickCount64();
+            if (on < 0) { const char *e = getenv("RECOMP_AUDIO_STATS"); on = e && *e && *e != '0'; }
+            if (on) {
+                smp += (unsigned long)XA2_BUF_SAMPLES;
+                if (!t0) t0 = now;
+                if (now - t0 >= 1000) {
+                    fprintf(stderr, "[AUDIO] second: %lu samples/s, underruns %u (+%u)\n",
+                            (unsigned long)(smp * 1000ull / (now - t0)), g_xa2_underruns,
+                            g_xa2_underruns - (unsigned)under0);
+                    under0 = g_xa2_underruns; smp = 0; t0 = now;
+                }
+            }
+        }
     }
     return ok;
 }

@@ -578,6 +578,43 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     }
 }
 
+/* Enter only if that cannot wait: the lock is free or already this
+ * thread's. 1 = entered (as xbox_RtlEnterCriticalSection would have), 0 =
+ * nothing done. For the kernel dispatch, which keeps the guest CPU across
+ * an uncontended Enter (kernel_bridge.c, RECOMP_CS_KEEP_CPU). */
+int xbox_RtlEnterCriticalSectionNoWait(PRTL_CRITICAL_SECTION CriticalSection)
+{
+    if (g_cs_single_mode == 2) {           /* guest-struct mode */
+        uint8_t* g = (uint8_t*)CriticalSection;
+        volatile LONG* lock = (volatile LONG*)(g + 0x10);
+        uint32_t* rec  = (uint32_t*)(g + 0x14);
+        volatile uint32_t* owner = (volatile uint32_t*)(g + 0x18);
+        uint32_t me = xbox_cs_guest_tid();
+        if (!cs_guest_is_cs(g))
+            return 0;                      /* the shadow or a first claim: the full path */
+        if (InterlockedCompareExchange(lock, 0, -1) == -1) {
+            *owner = me;
+            *rec = 1;
+            return 1;
+        }
+        if (*owner == me) {
+            InterlockedIncrement(lock);
+            (*rec)++;
+            return 1;
+        }
+        return 0;
+    }
+    {
+        CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
+        if (!cs || !TryEnterCriticalSection(cs))
+            return 0;
+        InterlockedIncrement(&g_cs_enters);
+        crt_lock_trace("take", CriticalSection);
+        xbox_cs_note_owner(cs);
+        return 1;
+    }
+}
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
     if (g_cs_single_mode == 2) {           /* guest-struct mode */

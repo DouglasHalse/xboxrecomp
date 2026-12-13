@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(vblank_grid_test C)
+# Pure arithmetic (src/kernel/vblank_grid.c): no runtime to link.
+set(CMAKE_C_STANDARD 11)
+add_executable(vblank_grid_test test_main.c ../../src/kernel/vblank_grid.c)
+target_include_directories(vblank_grid_test PRIVATE ../../src/kernel)
+if(NOT MSVC)
+    target_link_libraries(vblank_grid_test PRIVATE m)
+endif()
+enable_testing()
+add_test(NAME vblank_grid_test COMMAND vblank_grid_test)

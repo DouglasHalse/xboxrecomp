@@ -31,6 +31,7 @@
 #include "xbox_memory_layout.h"
 #include "platform/host_time.h"
 #include "recomp_icall_feedback.h"
+#include "vblank_grid.h"
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
@@ -1927,9 +1928,18 @@ static void bridge_RtlInitializeCriticalSection(void)
     g_eax = 0;
 }
 
+/* Set by kernel_thunk_dispatch when it entered the lock itself (keeping the
+ * guest CPU); the bridge then only returns. */
+static RECOMP_TLS int t_cs_entered;
+
 static void bridge_RtlEnterCriticalSection(void)
 {
     uint32_t cs_va = STACK_ARG(0);
+    if (t_cs_entered) {
+        t_cs_entered = 0;
+        g_eax = 0;
+        return;
+    }
     xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(cs_va));
     g_eax = 0;
 }
@@ -3524,6 +3534,139 @@ static uint64_t vblank_due(uint64_t t0_ns, uint64_t n)
     return t0_ns + n * 1000000000ull / 60u;
 }
 
+/* The vblank grid (vblank_grid.c, from SSX3-recomp PR #25): free at
+ * RECOMP_VBLANK_HZ (60), or, with RECOMP_VBLANK_SYNC=display, locked to the
+ * refreshes a presenter reports (xbox_VblankDisplayRefresh) when the display
+ * runs at a multiple of 60 Hz. On the same clock as the paced schedule
+ * (xbox_HostNowNs, in ms). RECOMP_VBLANK_SYNC=free keeps the schedule
+ * below as it was. */
+static vg_grid g_vgrid;
+static SRWLOCK g_vgrid_lock = SRWLOCK_INIT;
+static int     g_vgrid_ready;
+static int     g_vgrid_sync = -1;          /* RECOMP_VBLANK_SYNC=display */
+
+static double grid_now_ms(void)
+{
+    return (double)xbox_HostNowNs() / 1e6;
+}
+
+static int vgrid_sync(void)
+{
+    if (g_vgrid_sync < 0) {
+        const char *e = getenv("RECOMP_VBLANK_SYNC");
+        g_vgrid_sync = e && !strcmp(e, "display");
+    }
+    return g_vgrid_sync;
+}
+
+static void vgrid_init_locked(void)
+{
+    if (!g_vgrid_ready) {
+        const char *hz = getenv("RECOMP_VBLANK_HZ");
+        vg_init(&g_vgrid, hz && atof(hz) >= 10.0 && atof(hz) <= 240.0 ? atof(hz) : 60.0);
+        g_vgrid_ready = 1;
+    }
+}
+
+void xbox_VblankDisplayRefresh(double when_ms, double period_ms)
+{
+    if (!vgrid_sync())
+        return;
+    AcquireSRWLockExclusive(&g_vgrid_lock);
+    vgrid_init_locked();
+    {
+        int was = vg_locked(&g_vgrid, when_ms);
+        vg_display_report(&g_vgrid, when_ms, period_ms);
+        if (vg_locked(&g_vgrid, when_ms) != was || (was && g_vgrid.reports == 1)) {
+            double per = g_vgrid.mult ? g_vgrid.mult * g_vgrid.disp_ms : 0;
+            if (vg_locked(&g_vgrid, when_ms))
+                fprintf(stderr, "[PACING] vblank grid locked to the display: %.3f Hz, every %d refresh(es)%s\n",
+                        1000.0 / g_vgrid.disp_ms, g_vgrid.mult,
+                        per > 1000.0 / 60.0 * 1.0005 ? " -- the game runs 0.1% slow at this rate" : "");
+            else
+                fprintf(stderr, "[PACING] vblank grid free at 60 Hz (display %.3f Hz is not a multiple of 60)\n",
+                        1000.0 / g_vgrid.disp_ms);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_vgrid_lock);
+}
+
+double xbox_VblankNearestEdgeMs(double t_ms)
+{
+    double e;
+    AcquireSRWLockShared(&g_vgrid_lock);
+    e = g_vgrid_ready ? vg_nearest_edge(&g_vgrid, t_ms) : t_ms;
+    ReleaseSRWLockShared(&g_vgrid_lock);
+    return e;
+}
+
+/* The window display's refresh grid as last reported (fixed-rate displays):
+ * 1 and its period and one refresh time (ms, the host clock), else 0. */
+int xbox_VblankDisplayGrid(double *period_ms, double *anchor_ms)
+{
+    int ok;
+    AcquireSRWLockShared(&g_vgrid_lock);
+    ok = g_vgrid_ready && g_vgrid.disp_ms > 0;
+    if (ok) { *period_ms = g_vgrid.disp_ms; *anchor_ms = g_vgrid.anchor_ms; }
+    ReleaseSRWLockShared(&g_vgrid_lock);
+    return ok;
+}
+
+double xbox_VblankLastEdgeMs(void)
+{
+    double e;
+    AcquireSRWLockShared(&g_vgrid_lock);
+    e = g_vgrid_ready ? vg_last_edge(&g_vgrid) : 0;
+    ReleaseSRWLockShared(&g_vgrid_lock);
+    return e;
+}
+
+int xbox_VblankLocked(void)
+{
+    int l;
+    AcquireSRWLockShared(&g_vgrid_lock);
+    l = g_vgrid_ready && vg_locked(&g_vgrid, grid_now_ms());
+    ReleaseSRWLockShared(&g_vgrid_lock);
+    return l;
+}
+
+/* The title's frame timer on the vblank grid: a tick wrapped with
+ * xbox_KeSetTimerSnapToVblank(1) at its start re-arms its one-shot timer
+ * (on the same thread) for the grid edge after the one it fired on,
+ * instead of its own whole-millisecond delay. */
+static RECOMP_TLS double t_snap_fire_ms;   /* 0 = off */
+static volatile LONG g_timer_snaps;
+
+void xbox_KeSetTimerSnapToVblank(int on)
+{
+    t_snap_fire_ms = on ? grid_now_ms() : 0.0;
+}
+
+/* The grid edge the current thread's tick belongs to; 0 when none. */
+double xbox_VblankTickEdgeMs(void)
+{
+    double e;
+    if (!t_snap_fire_ms)
+        return 0.0;
+    AcquireSRWLockShared(&g_vgrid_lock);
+    e = g_vgrid_ready ? vg_own_edge(&g_vgrid, t_snap_fire_ms) : 0.0;
+    ReleaseSRWLockShared(&g_vgrid_lock);
+    return e;
+}
+
+/* due_ms on the grid clock; the snapped due time (same clock). */
+static double snap_due_ms(double due_ms)
+{
+    double d;
+    if (!t_snap_fire_ms)
+        return due_ms;
+    AcquireSRWLockShared(&g_vgrid_lock);
+    d = g_vgrid_ready ? vg_snap_due(&g_vgrid, t_snap_fire_ms, grid_now_ms()) : due_ms;
+    ReleaseSRWLockShared(&g_vgrid_lock);
+    InterlockedIncrement(&g_timer_snaps);
+    return d;
+}
+
 static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
 {
     static uint64_t t0_ns, count;
@@ -3533,6 +3676,23 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
     *next_due_ns = 0;
     if (kernel_vblank_mode() != XBOX_VBLANK_PACED)
         return 0;
+    if (vgrid_sync()) {
+        /* On the grid: its own stall restart, and edges on the display's
+         * refreshes while it is locked. */
+        double next;
+        int due;
+        AcquireSRWLockExclusive(&g_vgrid_lock);
+        vgrid_init_locked();
+        due = vg_due(&g_vgrid, (double)now_ns / 1e6);
+        next = vg_next_edge(&g_vgrid);
+        ReleaseSRWLockExclusive(&g_vgrid_lock);
+        *next_due_ns = next > 0.0 ? (uint64_t)(next * 1e6) : now_ns + 1000000u;
+        if (!due)
+            return 0;
+        kernel_vblank_count(kernel_clock_ms());
+        kernel_vblank_raise();
+        return 1;
+    }
     if (!started) {
         started = 1;
         t0_ns = now_ns;
@@ -4139,6 +4299,14 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
         g_timers[free_slot].timer_va  = timer_va;
         g_timers[free_slot].dpc_va    = dpc_va;
         g_timers[free_slot].due_ms    = kernel_timer_clock_ms() + delay_ms;
+        if (t_snap_fire_ms && kernel_timer_paced()) {
+            /* A frame-timer tick re-arming itself: on the grid's next edge
+             * (the timer clock and the grid's are both the performance
+             * counter; whole ms, rounded up so it never fires early). */
+            double d = snap_due_ms((double)g_timers[free_slot].due_ms);
+            long long dm = (long long)d;
+            g_timers[free_slot].due_ms = dm + (d > (double)dm ? 1 : 0);
+        }
         g_timers[free_slot].period_ms = period_ms;
     }
     LeaveCriticalSection(&g_timer_lock);
@@ -7757,6 +7925,11 @@ static CRITICAL_SECTION *bridge_try_cs_shadow(uint32_t guest)
 /* 278: VOID RtlEnterCriticalSectionAndRegion(PRTL_CRITICAL_SECTION) */
 static void bridge_RtlEnterCriticalSectionAndRegion(void)
 {
+    if (t_cs_entered) {
+        t_cs_entered = 0;
+        g_eax = 0;
+        return;
+    }
     xbox_RtlEnterCriticalSection((PRTL_CRITICAL_SECTION)XBOX_TO_NATIVE(STACK_ARG(0)));
     g_eax = 0;
 }
@@ -11176,12 +11349,47 @@ void guest_cpu_part(void)
  * APC, an unwind handler) makes its own kernel calls through here too: they
  * find the CPU as the bridge's callback entry left it and restore that, so
  * the routine returns into the bridge holding what it held. */
+/* Critical sections keep the guest CPU (RECOMP_CS_KEEP_CPU=0: every call
+ * lets go, as upstream). On the Xbox an uncontended RtlEnterCriticalSection
+ * and every RtlLeaveCriticalSection are a few instructions on the calling
+ * thread: no other thread runs in between. Letting go there makes each lock
+ * operation a preemption point the console does not have, and EA's code,
+ * which takes some locks around only part of its work, comes apart: the
+ * world streamer's request list got a garbage slot index (sub_0020CAB0 with
+ * 0x171B2880) and the race load crashed or stalled at 43%. The same fix as
+ * on the v0.13 toolkit (dropped in the v0.18 rebase, when upstream's
+ * scheduler passed 16/16 -- later timing changes brought it back): Leave
+ * never lets go; Enter takes a free lock without letting go and lets go
+ * only to wait. */
+static int cs_keep_cpu(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_CS_KEEP_CPU");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 static void kernel_thunk_dispatch(void)
 {
     int slot = g_kernel_dispatch_slot;
-    int held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL,
-                                    slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE
-                                    ? g_slot_ordinals[slot] : 0);
+    ULONG ord = slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE ? g_slot_ordinals[slot] : 0;
+    int held;
+    if ((ord == 277 || ord == 278 || ord == 294 || ord == 295) && cs_keep_cpu()) {
+        /* the argument: above the dummy return address the body pops */
+        uint32_t cs_va = BRIDGE_MEM32(g_esp + 4);
+        if (ord == 294 || ord == 295
+            || (cs_va && xbox_RtlEnterCriticalSectionNoWait(
+                             (PRTL_CRITICAL_SECTION)XBOX_TO_NATIVE(cs_va)))) {
+            if (ord == 277 || ord == 278)
+                t_cs_entered = 1;
+            kernel_thunk_dispatch_body();
+            t_cs_entered = 0;
+            return;
+        }
+    }
+    held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, ord);
     kernel_thunk_dispatch_body();
     if (held)
         xbox_GuestCpuAcquire();
