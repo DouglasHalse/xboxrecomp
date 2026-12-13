@@ -276,3 +276,34 @@ void xbox_FramebufferOsd(const char *text)
 {
     (void)text;
 }
+
+/* The frame's emulated vblank is for the Windows presenter's pacing
+ * (fb_present.c); this presenter shows frames as they come. (PR #25) */
+void xbox_FramebufferPublishImageVbl(const uint32_t *px, uint32_t w, uint32_t h, double vblank_ms)
+{
+    (void)vblank_ms;
+    xbox_FramebufferPublishImage(px, w, h);
+}
+
+/* Frames shared on the GPU are the Windows presenter's (fb_present.c). */
+int xbox_FramebufferSharedMake(uint32_t w, uint32_t h, void *handles[20], uint8_t luid[8])
+{
+    (void)w; (void)h; (void)handles; (void)luid;
+    return 0;
+}
+
+void xbox_FramebufferPublishShared(int tex, uint32_t w, uint32_t h, double vblank_ms)
+{
+    (void)tex; (void)w; (void)h; (void)vblank_ms;
+}
+
+int xbox_FramebufferSharedClaim(int i)
+{
+    (void)i;
+    return 1;
+}
+
+void xbox_FramebufferSharedRelease(int i)
+{
+    (void)i;
+}

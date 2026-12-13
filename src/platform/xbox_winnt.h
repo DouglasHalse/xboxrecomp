@@ -156,7 +156,7 @@ typedef void              *HWND, *HDC, *HBITMAP, *HICON, *HMENU, *HCURSOR;
 /* PCONTEXT: Windows VEH register state. On Linux the equivalent is
  * ucontext_t*; we leave it opaque here since Linux callers don't use it. */
  
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 /* On gcc these data structures are necessary  even if anyone is going to be used*/
 typedef union Register{
 	uint32_t X; // all register

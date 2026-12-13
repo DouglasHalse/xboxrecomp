@@ -18,6 +18,9 @@
 #include "win32_compat.h"
 
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -209,6 +212,7 @@ BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn, PVOID param, PVOID *
 
 /* Forward decl; the definition lives further down with the wait helpers. */
 static void deadline_from_ms(DWORD ms, struct timespec *ts);
+static int cond_wait_until(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *mono);
 
 static void cv_lazy_init(PCONDITION_VARIABLE cv)
 {
@@ -238,7 +242,7 @@ BOOL SleepConditionVariableCS(PCONDITION_VARIABLE cv, PCRITICAL_SECTION cs, DWOR
     }
     struct timespec ts;
     deadline_from_ms(ms, &ts);
-    int rc = pthread_cond_timedwait(c, m, &ts);
+    int rc = cond_wait_until(c, m, &ts);
     if (rc == ETIMEDOUT) { SetLastError(WAIT_TIMEOUT); return FALSE; }
     return TRUE;
 }
@@ -274,6 +278,9 @@ typedef struct w32_object {
     /* event */
     int             signaled;
     int             manual_reset;
+    int             waiters;      /* threads blocked in wait_single on it */
+    unsigned        pulse_gen;    /* bumped by PulseEvent */
+    int             pulse_avail;  /* waiters a pulse may still release */
 
     /* semaphore */
     long            sem_count;
@@ -316,6 +323,12 @@ typedef struct w32_object {
     int             fd;
     SIZE_T          map_size;
     char           *file_path;
+
+    /* a file or directory inside the mounted disc image (kernel/xiso.c):
+     * 0 = an ordinary host file; 1 = image file, 2 = image directory */
+    int             iso_kind;
+    int             iso_node;
+    unsigned long long iso_off, iso_size, iso_pos;
 } w32_object;
 
 /* pseudo handles for "current thread"/"current process" */
@@ -576,6 +589,32 @@ int w32_handle_fd(HANDLE h)
     return (o && o->kind == K_FILE) ? o->fd : -1;
 }
 
+void w32_handle_set_iso(HANDLE h, int kind, unsigned long long off,
+                        unsigned long long size, int node)
+{
+    w32_object *o = obj_from_handle(h);   /* handles are table ids */
+    if (!o || o->kind != K_FILE)
+        return;
+    o->iso_kind = kind;
+    o->iso_off  = off;
+    o->iso_size = size;
+    o->iso_node = node;
+    o->iso_pos  = 0;
+}
+
+int w32_handle_iso(HANDLE h, unsigned long long *off, unsigned long long *size,
+                   int *node, unsigned long long **pos)
+{
+    w32_object *o = obj_from_handle(h);   /* handles are table ids */
+    if (!o || o->kind != K_FILE || !o->iso_kind)
+        return 0;
+    if (off)  *off  = o->iso_off;
+    if (size) *size = o->iso_size;
+    if (node) *node = o->iso_node;
+    if (pos)  *pos  = &o->iso_pos;
+    return o->iso_kind;
+}
+
 const char *w32_handle_path(HANDLE h)
 {
     w32_object *o = obj_from_handle(h);
@@ -680,9 +719,45 @@ BOOL DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc, PHANDLE dst,
 }
 
 /* ---- deadline helper -------------------------------------------------- */
+/* Deadlines are on the monotonic clock: Win32 timeouts are relative, and a
+ * wall-clock step (NTP, a manual change, waking from sleep) must not stretch
+ * or cut them -- the kernel timer/vblank thread waits like this. */
+static int cond_wait_until(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *mono)
+{
+    struct timespec now, rel;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    rel.tv_sec  = mono->tv_sec - now.tv_sec;
+    rel.tv_nsec = mono->tv_nsec - now.tv_nsec;
+    if (rel.tv_nsec < 0) { rel.tv_sec--; rel.tv_nsec += 1000000000L; }
+    if (rel.tv_sec < 0) return ETIMEDOUT;
+#if defined(__APPLE__)
+    return pthread_cond_timedwait_relative_np(c, m, &rel);
+#else
+    {
+        /* Conditions use the default (realtime) clock here: turn the
+         * remaining time into a realtime deadline at the last moment, so a
+         * clock step can only affect this one slice, which the callers
+         * re-check against the monotonic deadline. */
+        struct timespec abs;
+        clock_gettime(CLOCK_REALTIME, &abs);
+        abs.tv_sec  += rel.tv_sec;
+        abs.tv_nsec += rel.tv_nsec;
+        if (abs.tv_nsec >= 1000000000L) { abs.tv_sec++; abs.tv_nsec -= 1000000000L; }
+        int rc = pthread_cond_timedwait(c, m, &abs);
+        if (rc == ETIMEDOUT) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec < mono->tv_sec ||
+                (now.tv_sec == mono->tv_sec && now.tv_nsec < mono->tv_nsec))
+                rc = 0;   /* the wall clock jumped ahead: a spurious wake */
+        }
+        return rc;
+    }
+#endif
+}
+
 static void deadline_from_ms(DWORD ms, struct timespec *ts)
 {
-    clock_gettime(CLOCK_REALTIME, ts);
+    clock_gettime(CLOCK_MONOTONIC, ts);
     ts->tv_sec  += ms / 1000;
     ts->tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
@@ -722,7 +797,7 @@ static int waitable_due(w32_object *o)
     struct timespec now;
     if (o->waitable_triggered) return 1;
     if (!o->waitable_armed) return 0;
-    clock_gettime(CLOCK_REALTIME, &now);
+    clock_gettime(CLOCK_MONOTONIC, &now);
     if (timespec_before(&now, &o->waitable_due_time)) return 0;
     o->waitable_triggered = 1;
     return 1;
@@ -740,11 +815,20 @@ static DWORD wait_single(w32_object *o, DWORD ms)
 
     pthread_mutex_lock(&o->lock);
     DWORD result = WAIT_OBJECT_0;
+    unsigned pulse0 = o->pulse_gen;
+    int pulsed = 0, counted = 0;
 
     for (;;) {
         int ready = 0;
         switch (o->kind) {
-        case K_EVENT:  ready = o->signaled; break;
+        case K_EVENT:
+            ready = o->signaled;
+            /* A PulseEvent since this wait began releases it once. */
+            if (!ready && counted && o->pulse_gen != pulse0 && o->pulse_avail > 0) {
+                o->pulse_avail--;
+                ready = pulsed = 1;
+            }
+            break;
         case K_THREAD: ready = o->exited;   break;
         case K_SEM:    ready = (o->sem_count > 0); break;
         case K_MUTEX:
@@ -754,6 +838,10 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         default:       ready = 1; break;
         }
         if (ready) break;
+        if (o->kind == K_EVENT && !counted) {
+            o->waiters++;
+            counted = 1;
+        }
 
         /* An armed timer has its own deadline. Waiting on the caller's alone
          * would sleep straight past the due time, so take whichever comes
@@ -765,23 +853,25 @@ static DWORD wait_single(w32_object *o, DWORD ms)
             until = o->waitable_due_time;
             bounded = 1;
         }
-        int rc = bounded ? pthread_cond_timedwait(&o->cond, &o->lock, &until)
+        int rc = bounded ? cond_wait_until(&o->cond, &o->lock, &until)
                          : pthread_cond_wait(&o->cond, &o->lock);
         if (rc == ETIMEDOUT && timed && !timespec_before(&until, &ts)) {
             result = WAIT_TIMEOUT; break;
         }
     }
 
+    if (counted)
+        o->waiters--;
     if (result == WAIT_OBJECT_0) {
         switch (o->kind) {
-        case K_EVENT: if (!o->manual_reset) o->signaled = 0; break;
+        case K_EVENT: if (!o->manual_reset && !pulsed) o->signaled = 0; break;
         case K_WAITABLE_TIMER:
             if (!o->waitable_manual_reset && o->waitable_period_ms > 0) {
                 /* Periodic synchronization timer: the next expiry is one
                  * period after the last due time (on the grid, catching up
                  * if the waiter was late), and it stays armed. */
                 struct timespec now;
-                clock_gettime(CLOCK_REALTIME, &now);
+                clock_gettime(CLOCK_MONOTONIC, &now);
                 do {
                     long long ns = o->waitable_due_time.tv_nsec + (long long)o->waitable_period_ms * 1000000LL;
                     o->waitable_due_time.tv_sec += (time_t)(ns / 1000000000LL);
@@ -799,6 +889,28 @@ static DWORD wait_single(w32_object *o, DWORD ms)
     }
     pthread_mutex_unlock(&o->lock);
     return result;
+}
+
+/* Would a wait on h succeed now? Does not consume anything. */
+static int obj_ready_peek(HANDLE h)
+{
+    w32_object *o;
+    int ready;
+    if (!h || h == PSEUDO_CURRENT_THREAD || h == PSEUDO_CURRENT_PROCESS)
+        return 1;
+    if (!(o = obj_from_handle(h)))     /* handles are table ids, not pointers */
+        return 0;
+    pthread_mutex_lock(&o->lock);
+    switch (o->kind) {
+    case K_EVENT:  ready = o->signaled; break;
+    case K_THREAD: ready = o->exited;   break;
+    case K_SEM:    ready = (o->sem_count > 0); break;
+    case K_MUTEX:  ready = (o->mtx_owner == 0 || o->mtx_owner == GetCurrentThreadId()); break;
+    case K_WAITABLE_TIMER: ready = waitable_due(o); break;
+    default:       ready = 1; break;
+    }
+    pthread_mutex_unlock(&o->lock);
+    return ready;
 }
 
 DWORD WaitForSingleObject(HANDLE h, DWORD ms)
@@ -864,10 +976,17 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
             return WAIT_IO_COMPLETION;
 
         if (waitAll) {
+            /* Look first, take only when every object is ready: taking them
+             * one by one consumed auto-reset events, semaphore counts and
+             * mutexes of a set that was not complete yet. */
             DWORD got = 0;
             for (DWORD i = 0; i < count; i++)
-                if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) got++;
-            if (got == count) return WAIT_OBJECT_0;
+                if (obj_ready_peek(handles[i])) got++;
+            if (got == count) {
+                for (DWORD i = 0; i < count; i++)
+                    WaitForSingleObject(handles[i], 0);
+                return WAIT_OBJECT_0;
+            }
         } else {
             for (DWORD i = 0; i < count; i++)
                 if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0)
@@ -876,7 +995,7 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
 
         if (timed) {
             struct timespec now;
-            clock_gettime(CLOCK_REALTIME, &now);
+            clock_gettime(CLOCK_MONOTONIC, &now);
             if (now.tv_sec > ts.tv_sec ||
                 (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
                 return WAIT_TIMEOUT;
@@ -928,9 +1047,16 @@ BOOL PulseEvent(HANDLE h)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_EVENT) return FALSE;
+    /* Win32: release the threads already waiting (all of them for a
+     * manual-reset event, one for auto-reset) and leave the event reset. The
+     * old version set and cleared the flag under the lock, so the woken
+     * waiters saw it cleared and slept on: a pulse released nobody. */
     pthread_mutex_lock(&o->lock);
-    o->signaled = 1;
-    pthread_cond_broadcast(&o->cond);
+    if (o->waiters > 0) {
+        o->pulse_gen++;
+        o->pulse_avail = o->manual_reset ? o->waiters : 1;
+        pthread_cond_broadcast(&o->cond);
+    }
     o->signaled = 0;
     pthread_mutex_unlock(&o->lock);
     return TRUE;
@@ -1098,8 +1224,14 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    if (stackSize)
-        pthread_attr_setstacksize(&attr, stackSize < 65536 ? 65536 : stackSize);
+    /* Guest call chains are native call chains, so guest threads need deep
+     * stacks. Win32 reserves at least 1 MB (the size passed is a commit);
+     * the pthread default is only 512 KB on macOS. 8 MB everywhere, as the
+     * Linux default: address space, not memory, until it is touched. */
+    {
+        SIZE_T want = stackSize > (8u << 20) ? stackSize : (SIZE_T)(8u << 20);
+        pthread_attr_setstacksize(&attr, want);
+    }
 
     if (pthread_create(&o->thread, &attr, thread_trampoline, o) != 0) {
         pthread_attr_destroy(&attr);
@@ -1132,6 +1264,7 @@ VOID ExitThread(DWORD exitCode)
 
 BOOL GetExitCodeThread(HANDLE h, LPDWORD exitCode)
 {
+    if (h == PSEUDO_CURRENT_THREAD) h = GetCurrentThread();   /* NtCurrentThread() (PR #33) */
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD || !exitCode) return FALSE;
     pthread_mutex_lock(&o->lock);
@@ -1142,6 +1275,7 @@ BOOL GetExitCodeThread(HANDLE h, LPDWORD exitCode)
 
 DWORD ResumeThread(HANDLE h)
 {
+    if (h == PSEUDO_CURRENT_THREAD) h = GetCurrentThread();   /* NtCurrentThread() (PR #33) */
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD) return (DWORD)-1;
     pthread_mutex_lock(&o->lock);
@@ -1199,7 +1333,19 @@ BOOL SetThreadPriority(HANDLE h, int priority)
 {
     w32_object *o = (h == PSEUDO_CURRENT_THREAD) ? t_self_obj : obj_from_handle(h);
     if (o && o->kind == K_THREAD) o->priority = priority;
-    return TRUE;   /* real RT priorities need privileges; tracked only */
+#if defined(__APPLE__)
+    /* Real priorities need privileges; macOS's QoS classes do not, but only
+     * apply to the calling thread. The audio clock, the tick thread and
+     * guest threads raising themselves get the interactive class. */
+    if (h == PSEUDO_CURRENT_THREAD || (o && o == t_self_obj)) {
+        qos_class_t q = priority >= THREAD_PRIORITY_HIGHEST ? QOS_CLASS_USER_INTERACTIVE
+                      : priority > THREAD_PRIORITY_NORMAL  ? QOS_CLASS_USER_INITIATED
+                      : priority < THREAD_PRIORITY_NORMAL  ? QOS_CLASS_UTILITY
+                      : QOS_CLASS_DEFAULT;
+        pthread_set_qos_class_self_np(q, 0);
+    }
+#endif
+    return TRUE;   /* elsewhere tracked only */
 }
 
 int GetThreadPriority(HANDLE h)
@@ -1432,7 +1578,7 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
      * each expiry (wait_single); a periodic manual-reset timer stays
      * signalled after the first expiry, which is the same to a waiter. */
     if (dueTime->QuadPart <= 0) {
-        clock_gettime(CLOCK_REALTIME, &o->waitable_due_time);
+        clock_gettime(CLOCK_MONOTONIC, &o->waitable_due_time);
         LONGLONG ns = -dueTime->QuadPart * 100LL;
         o->waitable_due_time.tv_sec  += (time_t)(ns / 1000000000LL);
         o->waitable_due_time.tv_nsec += (long)(ns % 1000000000LL);
@@ -1442,9 +1588,18 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
         }
     } else {
         /* FILETIME epoch is 1601-01-01; Unix is 1970-01-01. */
+        /* An absolute (wall-clock) due time, kept as the equivalent point on
+         * the monotonic clock all waits use. */
         LONGLONG unix100ns = dueTime->QuadPart - 116444736000000000LL;
-        o->waitable_due_time.tv_sec  = (time_t)(unix100ns / 10000000LL);
-        o->waitable_due_time.tv_nsec = (long)((unix100ns % 10000000LL) * 100LL);
+        struct timespec rt, mt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        clock_gettime(CLOCK_MONOTONIC, &mt);
+        LONGLONG delta_ns = unix100ns * 100LL
+                          - ((LONGLONG)rt.tv_sec * 1000000000LL + rt.tv_nsec);
+        LONGLONG mono_ns = (LONGLONG)mt.tv_sec * 1000000000LL + mt.tv_nsec + delta_ns;
+        if (mono_ns < 0) mono_ns = 0;
+        o->waitable_due_time.tv_sec  = (time_t)(mono_ns / 1000000000LL);
+        o->waitable_due_time.tv_nsec = (long)(mono_ns % 1000000000LL);
     }
     o->waitable_period_ms = period > 0 ? period : 0;
     o->waitable_armed = 1;

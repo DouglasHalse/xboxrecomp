@@ -41,6 +41,8 @@ void xbox_FramebufferApplyGamma(uint32_t *px, size_t n);   /* fb_gamma.c */
  * them. */
 #include "keyboard.h"   /* src/input */
 #include "gpu_present.h"
+#include "kernel/present_cadence.h"
+#include "dxgi_vblank.h"
 #include "recomp_exit_hook.h"   /* src/platform */
 #include <stdbool.h>
 #include "pvideo_scanout.h"
@@ -257,6 +259,26 @@ static volatile LONG s_hi_tick;           /* tick of the last one */
 static volatile LONG s_hi_serial;         /* +1 per published frame */
 static HANDLE        s_hi_event;          /* set per published frame */
 
+/* Each frame's emulated vblank, for the presenter's pacing (host ms on the
+ * QPC clock). The title's port pushes, on its own thread, the vblank of the
+ * tick each rendered frame belongs to (xbox_FrameVblankPush, once per
+ * present); the backend pops one per flip (xbox_FrameVblankPop) and
+ * publishes the frame with it. Taken at publish time instead, a frame whose
+ * render took about one period got the vblank before or after its own from
+ * frame to frame -- a period of judder in where it was aimed. One producer,
+ * one consumer: a full FIFO drops the new entry, an empty one gives 0. */
+static double s_hi_vbl[3];                 /* each buffer's frame's vblank, ms */
+static uint64_t s_hi_arr[3];               /* when each buffer's frame was published, ns */
+static double s_pub_vbl;                   /* set by xbox_FramebufferPublishImageVbl */
+
+void xbox_FramebufferPublishImageVbl(const uint32_t *px, uint32_t w, uint32_t h, double vblank_ms)
+{
+    extern void xbox_FramebufferPublishImage(const uint32_t *px, uint32_t w, uint32_t h);
+    s_pub_vbl = vblank_ms;
+    xbox_FramebufferPublishImage(px, w, h);
+    s_pub_vbl = 0.0;
+}
+
 void xbox_FramebufferPublishImage(const uint32_t *px, uint32_t w, uint32_t h)
 {
     LONG b = s_hi_back;
@@ -272,6 +294,8 @@ void xbox_FramebufferPublishImage(const uint32_t *px, uint32_t w, uint32_t h)
     }
     memcpy(s_hi[b], px, n * 4);
     s_hi_w[b] = w; s_hi_h[b] = h;
+    s_hi_vbl[b] = s_pub_vbl;
+    s_hi_arr[b] = gpu_present_now_ns();
     s_hi_back = InterlockedExchange(&s_hi_mid, b | 4) & 3;
     InterlockedExchange(&s_hi_tick, (LONG)GetTickCount());
     InterlockedIncrement(&s_hi_serial);
@@ -296,6 +320,16 @@ static int hi_acquire(void)
  * number for a second, which nobody can tell apart from a real one. */
 static wchar_t       s_title[48] = L"Xbox Recomp";
 static volatile LONG s_flips;
+/* Cumulative window-loop counts for the title (xbox_FramebufferCounters):
+ * frames presented that were new, and loop passes (presents). */
+static volatile LONG s_tot_shown, s_tot_loops;
+
+void xbox_FramebufferCounters(long *flips, long *shown, long *loops)
+{
+    if (flips) *flips = s_flips;
+    if (shown) *shown = s_tot_shown;
+    if (loops) *loops = s_tot_loops;
+}
 static volatile LONG s_frame_draws;
 
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
@@ -397,6 +431,10 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
 /* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
  * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
  * gpu_present.c; the presenter letterboxes to any size.) */
+static volatile int s_fullscreen;       /* xbox_FramebufferIsFullscreen */
+static HWND s_fb_hwnd;                  /* for requests from other threads */
+#define WM_FB_REQUEST (WM_APP + 0x51)   /* wParam 1: fullscreen on/off (lParam) */
+
 static void fb_toggle_fullscreen(HWND h)
 {
     static int full;
@@ -420,7 +458,20 @@ static void fb_toggle_fullscreen(HWND h)
                      saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
         full = 0;
     }
+    s_fullscreen = full;
     fprintf(stderr, "[FBWIN] fullscreen %s\n", full ? "on" : "off");
+}
+
+/* From any thread: the window thread switches (WM_FB_REQUEST). */
+void xbox_FramebufferSetFullscreen(int on)
+{
+    if (s_fb_hwnd && (on != 0) != (s_fullscreen != 0))
+        PostMessageA(s_fb_hwnd, WM_FB_REQUEST, 1, on);
+}
+
+int xbox_FramebufferIsFullscreen(void)
+{
+    return s_fullscreen;
 }
 
 /* FPS overlay (F3, or RECOMP_FPS_OVERLAY=1 to start with it on): drawn
@@ -430,12 +481,6 @@ static void fb_toggle_fullscreen(HWND h)
  * (fewer: the window loop missed some), MAX = the longest gap between two
  * flips. A 5x7 pixel font, scaled with the image. */
 static volatile LONG s_overlay = -1;
-
-/* A port's own screen turns the counter on and off (ui_overlay.h). */
-void xbox_FramebufferSetFpsOverlay(int on)
-{
-    InterlockedExchange(&s_overlay, on ? 1 : 0);
-}
 static LONG s_pres_shown, s_pres_loops;  /* window thread only */
 static double s_pres_work, s_pres_work_max, s_pres_present;
 
@@ -459,6 +504,13 @@ static void fps_overlay_toggle(void)
     InterlockedExchange(&s_overlay, !s_overlay);
 }
 
+void xbox_FramebufferSetFpsOverlay(int on)
+{
+    InterlockedExchange(&s_overlay, on != 0);
+}
+
+int xbox_FramebufferFpsOverlayOn(void);
+
 static int fps_overlay_on(void)
 {
     if (s_overlay < 0) {
@@ -466,6 +518,11 @@ static int fps_overlay_on(void)
         s_overlay = e && *e && *e != '0';
     }
     return s_overlay > 0;
+}
+
+int xbox_FramebufferFpsOverlayOn(void)
+{
+    return fps_overlay_on();
 }
 
 /* 5x7 glyphs, one byte per row, bit 4 = leftmost column. */
@@ -494,7 +551,11 @@ static const unsigned char *glyph(char ch)
         {'.', {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}}, {':', {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}},
         {'-', {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}}, {'/', {0x01,0x01,0x02,0x04,0x08,0x10,0x10}},
         {'(', {0x02,0x04,0x08,0x08,0x08,0x04,0x02}}, {')', {0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
-        {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}}};
+        {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}}, {'>', {0x08,0x04,0x02,0x01,0x02,0x04,0x08}},
+        {'<', {0x02,0x04,0x08,0x10,0x08,0x04,0x02}}, {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
+        {',', {0x00,0x00,0x00,0x00,0x0C,0x04,0x08}}, {'=', {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}},
+        {'\'', {0x04,0x04,0x08,0x00,0x00,0x00,0x00}}, {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}},
+        {'?', {0x0E,0x11,0x01,0x02,0x04,0x00,0x04}}, {'&', {0x0C,0x12,0x14,0x08,0x15,0x12,0x0D}}};
     size_t i;
     if (ch >= '0' && ch <= '9')
         return g_digits[ch - '0'];
@@ -544,6 +605,113 @@ void xbox_FramebufferOsd(const char *text)
     InterlockedExchange(&s_osd_until, (LONG)GetTickCount() + 3000);
 }
 
+/* xbox_FramebufferMenu: a menu over the frame (a title's settings menu).
+ * Lines separated by '\n'; the first is the title; a line starting with
+ * '>' is the selected one (drawn highlighted, without the '>'). NULL or ""
+ * takes it away. */
+static char s_menu_text[2048];
+static volatile LONG s_menu_on;
+static SRWLOCK s_menu_lock = SRWLOCK_INIT;
+
+void xbox_FramebufferMenu(const char *text)
+{
+    AcquireSRWLockExclusive(&s_menu_lock);
+    snprintf(s_menu_text, sizeof s_menu_text, "%s", text ? text : "");
+    ReleaseSRWLockExclusive(&s_menu_lock);
+    InterlockedExchange(&s_menu_on, text && *text);
+}
+
+static void menu_text_at(uint32_t *px, uint32_t w, uint32_t h, const char *t, int len,
+                         int x0, int y0, int sc, uint32_t color)
+{
+    int i, r, cx, x, y;
+    for (i = 0; i < len; i++) {
+        const unsigned char *g = glyph(t[i]);
+        int gx = x0 + i * 6 * sc;
+        if (!g)
+            continue;
+        for (r = 0; r < 7; r++)
+            for (cx = 0; cx < 5; cx++)
+                if (g[r] & (0x10 >> cx))
+                    for (y = y0 + r * sc; y < y0 + (r + 1) * sc && y < (int)h; y++)
+                        for (x = gx + cx * sc; x < gx + (cx + 1) * sc && x < (int)w; x++)
+                            if (x >= 0 && y >= 0)
+                                px[(size_t)y * w + x] = color;
+    }
+}
+
+/* The menu laid out for a frame fw x fh and painted into px (pw x ph),
+ * shifted by (-offx, -offy): the frame itself (offsets 0, the panel
+ * darkens what is under it), or a box of the panel's own size for the
+ * shared-texture path (solid panel, shown as an overlay). *rect, when
+ * given, gets the panel's place in the frame. 0 when there is no menu. */
+static int menu_paint(uint32_t *px, uint32_t pw, uint32_t ph, int offx, int offy,
+                      uint32_t fw, uint32_t fh, int solid, int rect[4])
+{
+    char text[2048];
+    const char *lines[64];
+    int lens[64], n = 0, maxlen = 0, sc, lh, bw, bh, bx, by, i, x, y;
+    char *p;
+    if (!s_menu_on || fw < 160 || fh < 120)
+        return 0;
+    AcquireSRWLockShared(&s_menu_lock);
+    memcpy(text, s_menu_text, sizeof text);
+    ReleaseSRWLockShared(&s_menu_lock);
+    text[sizeof text - 1] = 0;
+    for (p = text; *p && n < 64; ) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        lines[n] = p;
+        lens[n] = (int)strlen(p);
+        if (lens[n] > maxlen) maxlen = lens[n];
+        n++;
+        if (!e) break;
+        p = e + 1;
+    }
+    if (!n)
+        return 0;
+    sc = (int)(fh / 300u);
+    if (sc < 2) sc = 2;
+    while (sc > 1 && ((maxlen + 4) * 6 * sc > (int)fw || (n + 2) * 11 * sc > (int)fh))
+        sc--;
+    lh = 11 * sc;
+    bw = (maxlen + 4) * 6 * sc;
+    bh = (n + 1) * lh + lh / 2;
+    bx = ((int)fw - bw) / 2; by = ((int)fh - bh) / 2;
+    if (bx < 0) bx = 0;
+    if (by < 0) by = 0;
+    if (rect) { rect[0] = bx; rect[1] = by; rect[2] = bw; rect[3] = bh; }
+    if (!px)
+        return 1;
+    bx -= offx; by -= offy;
+    for (y = by < 0 ? 0 : by; y < by + bh && y < (int)ph; y++)          /* the panel */
+        for (x = bx < 0 ? 0 : bx; x < bx + bw && x < (int)pw; x++) {
+            uint32_t q = px[(size_t)y * pw + x];
+            px[(size_t)y * pw + x] = solid ? 0x0E121Au : ((q >> 4) & 0x0F0F0F) + 0x0E121A;
+        }
+    for (i = 0; i < n; i++) {
+        int sel = lines[i][0] == '>';
+        const char *t = lines[i] + sel;
+        int len = lens[i] - sel, ty = by + lh / 2 + i * lh + (i ? lh / 2 : 0);
+        uint32_t col = i == 0 ? 0x80D0FF : 0xE8E8E8;
+        if (sel) {
+            for (y = ty - sc * 2; y < ty + 9 * sc && y < (int)ph; y++)
+                for (x = bx + sc * 3; x < bx + bw - sc * 3 && x < (int)pw; x++)
+                    if (x >= 0 && y >= 0)
+                        px[(size_t)y * pw + x] = 0x24507A;
+            col = 0xFFE060;
+        }
+        menu_text_at(px, pw, ph, t, len, bx + 2 * 6 * sc, ty, sc, col);
+    }
+    return 1;
+}
+
+static void menu_draw(uint32_t *px, uint32_t w, uint32_t h)
+{
+    if (px)
+        menu_paint(px, w, h, 0, 0, w, h, 0, NULL);
+}
+
 static void fps_overlay_draw(uint32_t *px, uint32_t w, uint32_t h)
 {
     char text[64];
@@ -568,12 +736,35 @@ static void fps_overlay_draw(uint32_t *px, uint32_t w, uint32_t h)
 /* Once a second from the window thread: the overlay's numbers, and with
  * RECOMP_FRAME_STATS the window loop's own (loops, new frames, time spent
  * copying + gamma + upload before Present, and in Present). */
+typedef struct { uint32_t count; pc_aim aim; } PcAimRec;
+static pc_pacer  s_pacer;
+static int       s_pstrat = -1, s_pvrr = -2, s_odd_warned;
+static uint64_t  s_odd_since;                   /* timed-odd on a fixed display since */
+static double    s_phz;
+static uint64_t  s_pprobe;
+static PcAimRec  s_paims[8];
+static uint32_t  s_paim_n, s_glass_count;
+static uint64_t  s_glass_prev;
+static int       s_g_shown, s_g_long;
+static double    s_g_max, s_g_min = 1e9;
+static uint32_t  s_g_slips0, s_g_lates0;
+static uint64_t  s_p_prev;                      /* the last present call */
+static double    s_p_min = 1e9, s_p_max;
+static double    s_lag_min = 1e9, s_lag_max;    /* vblank -> picked up, ms */
+static int       s_p_late;                      /* picked up after its aim */
+static float     s_lags[128];                   /* this second's vblank -> frame, ms */
+static int       s_nlags;
+
+static void pacing_second(void);
+static int  pacing_uneven_now(uint64_t now);
 static void present_second(LONG flips_delta, LONG shown, LONG loops, double work_ms,
                            double work_max, double present_ms)
 {
     LONG gap = InterlockedExchange(&s_flip_gap_max_us, 0);
-    snprintf(s_overlay_text, sizeof s_overlay_text, "FPS %ld  SHOWN %ld  MAX %ldMS",
-             (long)flips_delta, (long)shown, (long)((gap + 500) / 1000));
+    snprintf(s_overlay_text, sizeof s_overlay_text, "FPS %ld  SHOWN %ld  MAX %ldMS%s",
+             (long)flips_delta, (long)shown, (long)((gap + 500) / 1000),
+             pacing_uneven_now(gpu_present_now_ns()) ? "  UNEVEN AT THIS HZ" : "");
+    pacing_second();
     if (getenv("RECOMP_FRAME_STATS")) {
         fprintf(stderr, "[PRESENT] loops %ld new %ld | work avg %.1f max %.1f ms, present avg %.1f ms\n",
                 (long)loops, (long)shown, loops ? work_ms / loops : 0.0, work_max,
@@ -594,6 +785,11 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
+    if (m == WM_FB_REQUEST) {
+        if (w == 1 && (l != 0) != (s_fullscreen != 0))
+            fb_toggle_fullscreen(h);
+        return 0;
+    }
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:
@@ -860,6 +1056,8 @@ static void seq_frame(const uint32_t *px, uint32_t w, uint32_t h)
     }
 }
 
+static volatile LONG s_sh_tick;   /* when a shared frame was last published (below) */
+
 static void snap_trigger_poll(void)
 {
     static int checked;
@@ -893,7 +1091,10 @@ static void snap_trigger_poll(void)
             s_seq_have = 0;
             return;
         }
-        if (getenv("RECOMP_SNAP_PRESENTED") && gpu_present_active()) {
+        /* Shared frames (PR #26) never reach the CPU copy: what the window
+         * shows is the only current picture then. */
+        if ((getenv("RECOMP_SNAP_PRESENTED") || (LONG)GetTickCount() - s_sh_tick < 500)
+            && gpu_present_active()) {
             gpu_present_capture(path);    /* what the window shows */
             return;
         }
@@ -957,13 +1158,459 @@ static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
     return 0;
 }
 
+/* Frame pacing (RECOMP_PRESENT_TIMING=auto; legacy = present when ready).
+ * The strategy follows the window's display (dxgi_vblank.c), re-checked
+ * twice a second (present_cadence.h):
+ *   lock       fixed 60/120/240 Hz: the vblank grid is locked to the
+ *              display; each frame is presented for its own refresh;
+ *   timed      variable refresh (or nothing known): each frame at its
+ *              vblank + 12 ms, so the frames reach the display 1/60 s apart
+ *              and a VRR display refreshes evenly at their rate;
+ *   timed-odd  fixed, not a multiple of 60 (144, 165 Hz): as timed; even
+ *              cadence is impossible there and the log and overlay say so.
+ * On-glass times (GetFrameStatistics) are fed back to the pacer, which
+ * raises its depth or lead when frames miss. Flip model only. */
+static void pacing_probe(uint64_t now)
+{
+    pc_display d;
+    double hz = 0.0;
+    int exact = 0, vrr = -1, strat;
+    if (s_pstrat >= 0 && now < s_pprobe)
+        return;
+    s_pprobe = now + 500000000ull;
+    memset(&d, 0, sizeof d);
+    if (gpu_present_flip_model() && xbox_DxgiVblankDisplay(&hz, &exact, &vrr) && vrr >= 0) {
+        d.refresh_hz = hz;
+        d.vrr = vrr == 1;
+        d.min_hz = d.vrr ? 48.0 : hz;
+    }   /* fixed or variable not known yet: no rate, so timed (never a lock on a guess) */
+    strat = gpu_present_flip_model() ? pc_pick(&d, pc_setting(getenv("RECOMP_PRESENT_TIMING")))
+                                     : PC_LEGACY;
+    if (strat == s_pstrat && vrr == s_pvrr && (int)(hz * 100.0) == (int)(s_phz * 100.0))
+        return;
+    s_pstrat = strat; s_pvrr = vrr; s_phz = hz;
+    pc_pacer_init(&s_pacer, strat, &d, 5000000ull, 12000000ull, 1);
+    s_g_slips0 = s_g_lates0 = 0;
+    fprintf(stderr, "[PACING] presenting: %s (display %.2f Hz, %s)\n", pc_strategy_name(strat), hz,
+            vrr == 1 ? "variable refresh" : vrr == 0 ? "fixed refresh" : "refresh kind not known yet");
+    s_odd_since = strat == PC_TIMED_ODD && vrr == 0 ? now : 0;
+}
+
+/* The uneven-rate warning, once the display has been fixed-rate (no VRR)
+ * for 20 s: a G-Sync/FreeSync display reads as fixed until it takes the
+ * game's presents -- in a menu, behind another window -- and was warned
+ * about at start. */
+static int pacing_uneven_now(uint64_t now)
+{
+    if (!s_odd_since || now - s_odd_since < 20000000000ull)
+        return 0;
+    if (!s_odd_warned) {
+        s_odd_warned = 1;
+        fprintf(stderr, "[PACING] %.0f Hz display without VRR: 60 FPS cannot be shown evenly."
+                " Turn on G-Sync/FreeSync, or use 60/120/240 Hz.\n", s_phz);
+    }
+    return 1;
+}
+
+/* Present one frame paced -- CPU pixels px, or shared texture tex (px
+ * NULL) -- w x h, whose vblank was vbl (ms) and which was published at
+ * arr_ns; 0 when nothing was shown. */
+static int pacing_present_frame(const uint32_t *px, int tex, uint32_t w, uint32_t h, double vbl,
+                                uint64_t arr_ns)
+{
+    pc_aim aim;
+    uint64_t now = gpu_present_now_ns(), g;
+    uint32_t pc;
+    int r;
+    memset(&aim, 0, sizeof aim);
+    pacing_probe(now);
+    if (s_pstrat > PC_LEGACY && vbl > 0.0) {
+        /* How late the frame came, from its publish: measured when the
+         * window thread got to it instead, a long lead (the thread waiting
+         * for an earlier frame's time) read as lateness and raised the lead
+         * further -- to its 33 ms cap after a single hitch. */
+        double lag = (double)(arr_ns && arr_ns <= now ? arr_ns : now) / 1e6 - vbl;
+        if (lag < s_lag_min) s_lag_min = lag;
+        if (lag > s_lag_max) s_lag_max = lag;
+        if (s_nlags < 128 && lag >= 0.0 && lag < 200.0)
+            s_lags[s_nlags++] = (float)lag;
+        pc_pacer_aim(&s_pacer, (uint64_t)(vbl * 1e6), now, &aim);
+        if (aim.at_ns && now >= aim.at_ns)
+            s_p_late++;
+        if (aim.at_ns > now + 100000000ull)   /* never park a frame */
+            aim.at_ns = 0;
+    }
+    r = px ? gpu_present_frame_at(px, w, h, 1, aim.at_ns)
+           : gpu_present_shared_at(tex, w, h, 1, aim.at_ns);
+    {
+        uint64_t t = gpu_present_now_ns();
+        if (s_p_prev && t > s_p_prev && (double)(t - s_p_prev) / 1e6 > 25.0
+            && s_pstrat > PC_LEGACY && getenv("RECOMP_FRAME_STATS")) {
+            /* A present over 25 ms after the last: where this one's time went,
+             * and how late its frame was picked up (at most 2 lines a second). */
+            static uint64_t said;
+            static int n;
+            double st[5];
+            if (t - said > 1000000000ull) { said = t; n = 0; }
+            if (n++ < 2) {
+                gpu_present_last_steps(st);
+                fprintf(stderr, "[PRESENT-SLOW] %.1f ms since the last present: hand-over %.1f, latency wait %.1f,"
+                        " upload+draw %.1f, wait for its time %.1f, Present %.1f ms;"
+                        " frame %.1f ms after its vblank, aimed at vblank+%.1f, lead %.1f\n",
+                        (double)(t - s_p_prev) / 1e6, px ? 0.0 : st[4], st[0], st[1], st[2], st[3],
+                        vbl > 0.0 ? (double)now / 1e6 - vbl : -1.0,
+                        aim.at_ns && vbl > 0.0 ? (double)aim.at_ns / 1e6 - vbl : -1.0,
+                        s_pacer.lead_ns / 1e6);
+            }
+        }
+        if (s_p_prev && t > s_p_prev) {
+            double iv = (double)(t - s_p_prev) / 1e6;
+            if (iv < 50.0) {
+                if (iv < s_p_min) s_p_min = iv;
+                if (iv > s_p_max) s_p_max = iv;
+            }
+        }
+        s_p_prev = t;
+    }
+    if (r && s_pstrat > PC_LEGACY) {
+        PcAimRec *a = &s_paims[s_paim_n++ % 8];
+        a->count = gpu_present_last_count();
+        a->aim = aim;
+    }
+    if (gpu_present_glass(&pc, &g) && pc != s_glass_count) {
+        uint32_t i;
+        for (i = 0; i < 8; i++)
+            if (s_paims[i].count == pc) {
+                pc_pacer_glass(&s_pacer, &s_paims[i].aim, g);
+                break;
+            }
+        if (s_glass_prev && pc == s_glass_count + 1 && g > s_glass_prev) {
+            double iv = (double)(g - s_glass_prev) / 1e6;
+            s_g_shown++;
+            if (iv > s_g_max) s_g_max = iv;
+            if (iv < s_g_min) s_g_min = iv;
+            if (iv > 1.5 * 1000.0 / 60.0)
+                s_g_long++;
+        }
+        s_glass_count = pc;
+        s_glass_prev = g;
+    }
+    return r;
+}
+
+static int pacing_present(LONG k)
+{
+    gpu_present_overlay(NULL, 0, 0, 0, 0);       /* drawn into the pixels instead */
+    return pacing_present_frame(s_hi[k], -1, s_hi_w[k], s_hi_h[k], s_hi_vbl[k], s_hi_arr[k]);
+}
+
+/* Frames published as shared textures (the renderer copied them on the GPU,
+ * gpu_present.c): a queue the window thread empties, showing the newest
+ * and handing the others back. */
+typedef struct { int tex; uint32_t w, h; double vbl; uint64_t arr; } ShFrame;
+#define SHQ 32       /* frame rates above 60 publish several per tick */
+static ShFrame       s_shq[SHQ];
+static volatile LONG s_shq_head, s_shq_tail;
+
+void xbox_FramebufferPublishShared(int tex, uint32_t w, uint32_t h, double vblank_ms)
+{
+    LONG t = s_shq_tail;
+    ShFrame *f = &s_shq[t % SHQ];
+    f->tex = tex; f->w = w; f->h = h; f->vbl = vblank_ms;
+    f->arr = gpu_present_now_ns();
+    InterlockedExchange(&s_shq_tail, t + 1);
+    InterlockedExchange(&s_sh_tick, (LONG)GetTickCount());
+    if (s_hi_event)
+        SetEvent(s_hi_event);
+}
+
+/* A shared frame the renderer will not publish (a game frame between the
+ * points of a high-FPS grid): handed straight back. */
+void xbox_FramebufferSharedRelease(int i)
+{
+    /* Through the queue: the window thread hands it back in order (D3D11's
+     * device is the window thread's; the keyed mutex is not touched from
+     * the renderer's threads). */
+    xbox_FramebufferPublishShared(i, 0, 0, -1.0);
+}
+
+/* The renderer, before copying a frame into shared texture i: 1 = it is
+ * free (handed back) and now the renderer's. */
+int xbox_FramebufferSharedClaim(int i)
+{
+    return gpu_present_shared_claim(i);
+}
+
+int xbox_FramebufferSharedMake(uint32_t w, uint32_t h, void *handles[20], uint8_t luid[8])
+{
+    if (!gpu_present_active())
+        return 0;
+    /* Frames queued for the old textures are not shown (their indices name
+     * the new ones, which no frame has been copied into yet). */
+    InterlockedExchange(&s_shq_head, InterlockedCompareExchange(&s_shq_tail, 0, 0));
+    return gpu_present_shared_make(w, h, handles, luid);
+}
+
+/* The F3 counter as its own small box for a shared frame (the pixel path
+ * draws it into the frame): fps_overlay_draw's box and text, alone. */
+static void overlay_box_for(uint32_t frame_h)
+{
+    static uint32_t *box;
+    static size_t cap;
+    char text[48];
+    int sc = (int)(frame_h / 240u), len, i, x, y, bw, bh;
+    if (!fps_overlay_on()) {
+        gpu_present_overlay(NULL, 0, 0, 0, 0);
+        return;
+    }
+    memcpy(text, s_overlay_text, sizeof text);
+    text[sizeof text - 1] = 0;
+    len = (int)strlen(text);
+    if (sc < 2) sc = 2;
+    bw = (len * 6 + 2) * sc; bh = 10 * sc;
+    if (!len || (size_t)bw * bh > cap) {
+        free(box);
+        cap = len ? (size_t)bw * bh : 0;
+        box = cap ? (uint32_t *)malloc(cap * 4) : NULL;
+        if (!box) { cap = 0; gpu_present_overlay(NULL, 0, 0, 0, 0); return; }
+    }
+    memset(box, 0, (size_t)bw * bh * 4);
+    for (i = 0; i < len; i++) {
+        const unsigned char *g = glyph(text[i]);
+        int r, cx, gx = (i * 6 + 1) * sc, gy = sc + sc / 2;
+        if (!g)
+            continue;
+        for (r = 0; r < 7; r++)
+            for (cx = 0; cx < 5; cx++)
+                if (g[r] & (0x10 >> cx))
+                    for (y = gy + r * sc; y < gy + (r + 1) * sc && y < bh; y++)
+                        for (x = gx + cx * sc; x < gx + (cx + 1) * sc && x < bw; x++)
+                            box[(size_t)y * bw + x] = 0xFFFFFF;
+    }
+    gpu_present_overlay(box, (uint32_t)bw, (uint32_t)bh, (uint32_t)(sc * 3), (uint32_t)(sc * 3));
+}
+
+/* The settings menu (xbox_FramebufferMenu) for a shared frame: painted into
+ * a box of the panel's size and shown as the overlay (in place of the F3
+ * box while it is open). 1 when the menu is up. */
+static int menu_box_for(uint32_t fw, uint32_t fh)
+{
+    static uint32_t *box;
+    static size_t cap;
+    int r[4];
+    if (!menu_paint(NULL, 0, 0, 0, 0, fw, fh, 1, r) || r[2] <= 0 || r[3] <= 0)
+        return 0;
+    if ((size_t)r[2] * r[3] > cap) {
+        free(box);
+        cap = (size_t)r[2] * r[3];
+        if (!(box = (uint32_t *)malloc(cap * 4))) { cap = 0; return 0; }
+    }
+    menu_paint(box, (uint32_t)r[2], (uint32_t)r[3], r[0], r[1], fw, fh, 1, NULL);
+    gpu_present_overlay(box, (uint32_t)r[2], (uint32_t)r[3], (uint32_t)r[0], (uint32_t)r[1]);
+    return 1;
+}
+
+/* The window loop's shared branch: 1 when a shared frame was handled.
+ * Frames are shown in turn while each newer one's own time is still ahead
+ * (pc_pacer_skip): a timed lead over a refresh queues the next frame before
+ * this one is shown, and showing only the newest dropped every other frame.
+ * More than two waiting: behind, the older ones go (the renderer has four
+ * textures and must not wait for one). */
+/* RECOMP_FPS above 60 or 0 (unlimited, docs/HIGH-FPS.md in the title):
+ * the renderer publishes several frames per 60 Hz tick, stamped k/K of the
+ * tick apart; each is presented at its own stamp + 12 ms, bypassing the
+ * pacer (which spaces presents a display refresh apart). */
+static int hf_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *f = getenv("RECOMP_FPS");
+        on = f && *f && atoi(f) != 60;
+    }
+    return on;
+}
+
+static int shared_present_pending(void)
+{
+    LONG h = s_shq_head, t = InterlockedCompareExchange(&s_shq_tail, 0, 0);
+    ShFrame f;
+    if (h == t)
+        return 0;
+    if (hf_on()) {
+        /* RECOMP_HF_LEAD=<ms> (default 12): how long after its stamp an
+         * image is shown -- the images of a tick are rendered one after the
+         * other after the tick's own frame, so the last ones need longer. */
+        static uint64_t lead = 0;
+        uint64_t now = gpu_present_now_ns(), at;
+        if (!lead) {
+            const char *e = getenv("RECOMP_HF_LEAD");
+            lead = (uint64_t)((e && *e ? atof(e) : 12.0) * 1e6);
+            if (lead < 1000000ull) lead = 1000000ull;
+        }
+        if (t - h > SHQ)
+            h = t - SHQ;
+        while (h != t && s_shq[h % SHQ].vbl < 0.0)            /* released, not to be shown */
+            gpu_present_shared_retire(s_shq[h++ % SHQ].tex);
+        if (h == t) {
+            InterlockedExchange(&s_shq_head, h);
+            return 0;
+        }
+        while (t - h > 1 && (s_shq[(h + 1) % SHQ].vbl < 0.0
+                            || (uint64_t)(s_shq[(h + 1) % SHQ].vbl * 1e6) + lead <= now))
+            gpu_present_shared_retire(s_shq[h++ % SHQ].tex);   /* its successor is due: skip it */
+        f = s_shq[h % SHQ];
+        InterlockedExchange(&s_shq_head, h + 1);
+        if (!menu_box_for(f.w, f.h))
+            overlay_box_for(f.h);
+        at = (uint64_t)(f.vbl * 1e6) + lead;
+        if (at > now + 100000000ull || at <= now)
+            at = 0;
+        s_pres_shown++;
+        InterlockedIncrement(&s_tot_shown);
+        if (!gpu_present_shared_at(f.tex, f.w, f.h, 1, at)) {
+            /* Not shown (size changed, hand-over timed out): hand it back
+             * anyway, or the renderer waits on it next time round. */
+            gpu_present_shared_retire(f.tex);
+            Sleep(1);
+        }
+        s_pres_loops++;
+        InterlockedIncrement(&s_tot_loops);
+        {
+            static uint64_t prev;
+            uint64_t t2 = gpu_present_now_ns();
+            if (prev && t2 - prev > 50000000ull && getenv("RECOMP_FPS_STATS"))
+                fprintf(stderr, "[PRESENT] high-FPS present loop stalled %.0f ms (queue %ld)\n",
+                        (double)(t2 - prev) / 1e6, (long)(t - h));
+            prev = t2;
+        }
+        return 1;
+    }
+    if (t - h > SHQ)
+        h = t - SHQ;                          /* lost entries: none to hand back */
+    while (t - h > 1                          /* older ones: hand them back */
+           && (t - h > 2 || s_pstrat < 0
+               || pc_pacer_skip(&s_pacer, (uint64_t)(s_shq[(h + 1) % SHQ].vbl * 1e6),
+                                gpu_present_now_ns())))
+        gpu_present_shared_retire(s_shq[h++ % SHQ].tex);
+    f = s_shq[h % SHQ];
+    InterlockedExchange(&s_shq_head, h + 1);
+    if (!menu_box_for(f.w, f.h))
+        overlay_box_for(f.h);
+    s_pres_shown++;
+    InterlockedIncrement(&s_tot_shown);
+    if (!pacing_present_frame(NULL, f.tex, f.w, f.h, f.vbl, f.arr))
+        Sleep(1);
+    s_pres_loops++;
+    InterlockedIncrement(&s_tot_loops);
+    return 1;
+}
+
+/* Once a second with RECOMP_FRAME_STATS: what reached the glass. */
+static void pacing_second(void)
+{
+    static int calm;
+    if (s_pstrat < 0)
+        return;
+    /* The timed strategies' lead follows how late frames really come: the
+     * frame's way from its tick to here (update, render, the GPU executor,
+     * the readback) took 11-15 ms on the dev PC in a race, against a 12 ms
+     * lead, and a frame past its aim is shown when it comes: its arrival
+     * jitter went to the display (presents 14.6-19 ms apart under VRR).
+     * The lead is the second's 90th-percentile lateness plus 2 ms (12..33):
+     * raised at once, lowered 1 ms every 2 s -- a load's late frames do
+     * not leave the race's latency raised for long. */
+    if ((s_pstrat == PC_TIMED || s_pstrat == PC_TIMED_ODD) && s_nlags >= 10) {
+        static int down;
+        float sorted[128], want;
+        int i, j;
+        uint64_t w;
+        for (i = 0; i < s_nlags; i++) {             /* insertion sort, <= 128 */
+            float v = s_lags[i];
+            for (j = i; j > 0 && sorted[j - 1] > v; j--)
+                sorted[j] = sorted[j - 1];
+            sorted[j] = v;
+        }
+        want = sorted[(s_nlags * 9) / 10] + 2.0f;
+        if (want < 12.0f) want = 12.0f;
+        if (want > 33.0f) want = 33.0f;
+        w = (uint64_t)(want * 1e6f);
+        if (w > s_pacer.lead_ns) {
+            s_pacer.lead_ns = w;
+            down = 0;
+        } else if (w + 1000000ull <= s_pacer.lead_ns && ++down >= 2) {
+            s_pacer.lead_ns -= 1000000ull;
+            down = 0;
+        }
+    }
+    s_nlags = 0;
+    if (getenv("RECOMP_FRAME_STATS"))
+        fprintf(stderr, "[GLASS] %s %.2f Hz %s | shown %d, on-glass interval %.1f-%.1f ms,"
+                " over 25 ms %d | presents %.1f-%.1f ms | vblank->frame %.1f-%.1f ms, past its aim %d, lead %.0f ms | slips %u, lates %u\n",
+                pc_strategy_name(s_pstrat), s_phz,
+                s_pvrr == 1 ? "VRR" : s_pvrr == 0 ? "fixed" : "?", s_g_shown,
+                s_g_shown ? s_g_min : 0.0, s_g_max, s_g_long,
+                s_p_max > 0 ? s_p_min : 0.0, s_p_max,
+                s_lag_max > 0 ? s_lag_min : 0.0, s_lag_max, s_p_late, s_pacer.lead_ns / 1e6,
+                s_pacer.slips_all - s_g_slips0, s_pacer.lates_all - s_g_lates0);
+    s_g_slips0 = s_pacer.slips_all;
+    s_g_lates0 = s_pacer.lates_all;
+    s_g_shown = s_g_long = 0;
+    s_g_max = 0.0;
+    s_g_min = 1e9;
+    s_p_max = 0.0;
+    s_p_min = 1e9;
+    s_lag_max = 0.0;
+    s_lag_min = 1e9;
+    s_p_late = 0;
+}
+
+/* The work area of monitor n: 1 = the primary, then the others in the
+ * order EnumDisplayMonitors lists them. 0 when there is no such monitor. */
+typedef struct { int want, seen; RECT work; int found; } MonPick;
+
+static BOOL CALLBACK monitor_pick_cb(HMONITOR m, HDC dc, LPRECT r, LPARAM lp)
+{
+    MonPick *p = (MonPick *)lp;
+    MONITORINFO mi;
+    (void)dc; (void)r;
+    mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoA(m, &mi) || (mi.dwFlags & MONITORINFOF_PRIMARY))
+        return TRUE;                    /* the primary is number 1 */
+    if (++p->seen + 1 == p->want) {
+        p->work = mi.rcWork;
+        p->found = 1;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static int monitor_work_area(int n, RECT *out)
+{
+    MonPick p;
+    memset(&p, 0, sizeof p);
+    p.want = n;
+    if (n == 1) {
+        POINT o = {0, 0};
+        MONITORINFO mi;
+        mi.cbSize = sizeof mi;
+        if (!GetMonitorInfoA(MonitorFromPoint(o, MONITOR_DEFAULTTOPRIMARY), &mi))
+            return 0;
+        *out = mi.rcWork;
+        return 1;
+    }
+    EnumDisplayMonitors(NULL, NULL, monitor_pick_cb, (LPARAM)&p);
+    if (p.found)
+        *out = p.work;
+    return p.found;
+}
+
 static DWORD WINAPI fb_thread(LPVOID unused)
 {
     HWND hwnd;
     HDC hdc;
     BITMAPINFO bi;
     RECT r;
-    int fb_pinned;
+    int fb_pinned, behind = 0, on_monitor = 0;
 
     (void)unused;
 
@@ -994,6 +1641,16 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
             work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
         }
+        {   /* RECOMP_WINDOW_MONITOR=<n>: on monitor n (1 = the primary, 2 =
+             * the next one Windows lists ...), centred in its work area --
+             * scripted test runs put the window on a second screen. */
+            const char *mn = getenv("RECOMP_WINDOW_MONITOR");
+            RECT mw;
+            if (mn && atoi(mn) >= 1 && monitor_work_area(atoi(mn), &mw)) {
+                work = mw;
+                on_monitor = 1;
+            }
+        }
         for (;; scale -= 0.25) {
             r.left = 0; r.top = 0;
             {   /* RECOMP_ASPECT: the window has the renderer's frame shape */
@@ -1007,8 +1664,12 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                                  && r.bottom - r.top <= work.bottom - work.top))
                 break;
         }
+        /* RECOMP_WINDOW_BEHIND=1 (scripted test runs): shown without taking
+         * the focus, behind the other windows -- not minimized, so it keeps
+         * rendering and presenting. */
+        behind = getenv("RECOMP_WINDOW_BEHIND") && getenv("RECOMP_WINDOW_BEHIND")[0] != '0';
         hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
-                               WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               WS_OVERLAPPEDWINDOW | (behind ? 0 : WS_VISIBLE),
                                work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
                                work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
                                r.right - r.left, r.bottom - r.top,
@@ -1018,7 +1679,15 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         InterlockedExchange(&s_fb_running, 0);
         return 0;
     }
+    if (behind) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        /* behind the other windows -- unless it has a monitor of its own
+         * (RECOMP_WINDOW_MONITOR), where it is meant to be watched */
+        if (!on_monitor)
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     hdc = GetDC(hwnd);
+    s_fb_hwnd = hwnd;
     {
         /* RECOMP_FULLSCREEN=1: start in borderless fullscreen (F11 /
          * Alt+Enter still toggle) -- the launcher's "Fullscreen" box. */
@@ -1041,8 +1710,9 @@ static DWORD WINAPI fb_thread(LPVOID unused)
 
     fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
             s_fb_width, s_fb_height);
-    if (gpu_present_enabled())
-        gpu_present_init(hwnd, s_fb_width, s_fb_height);
+    if (gpu_present_enabled() && gpu_present_init(hwnd, s_fb_width, s_fb_height)
+        && gpu_present_flip_model())
+        xbox_DxgiVblankStart(hwnd);
     if (!s_hi_event)
         s_hi_event = CreateEventA(NULL, FALSE, FALSE, NULL);
 
@@ -1060,7 +1730,20 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 InterlockedExchange(&s_client_h, cr.bottom - cr.top);
             }
         }
-        if (gpu_present_active() && (s_hi_mid & 4 || s_hi_have)
+        if (gpu_present_active() && ((LONG)GetTickCount() - s_sh_tick < 500
+                                     || s_shq_head != InterlockedCompareExchange(&s_shq_tail, 0, 0))) {
+            /* Shared frames (the renderer copies each one into a texture
+             * of ours on the GPU): no pixels cross the CPU. Also while any
+             * are still queued: after the window thread was held (a window
+             * drag's modal loop) the renderer, finding none handed back,
+             * fell back to readback images -- serving only those left the
+             * queued textures with us for good (high FPS stuck at 60). */
+            if (!shared_present_pending()) {
+                MsgWaitForMultipleObjects(1, &s_hi_event, FALSE, 20, QS_ALLINPUT);
+                if (!shared_present_pending())
+                    goto window_tail;
+            }
+        } else if (gpu_present_active() && (s_hi_mid & 4 || s_hi_have)
             && (LONG)GetTickCount() - s_hi_tick < 500) {
             /* The backend's own image (full resolution), each new frame
              * presented once, as soon as it is published: wait for the next
@@ -1075,13 +1758,16 @@ static DWORD WINAPI fb_thread(LPVOID unused)
                 LONG k = s_hi_front;
                 double tw0 = pres_now_ms(), tw1;
                 fps_overlay_draw(s_hi[k], s_hi_w[k], s_hi_h[k]);
+                menu_draw(s_hi[k], s_hi_w[k], s_hi_h[k]);
                 if (s_seq_want)
                     seq_frame(s_hi[k], s_hi_w[k], s_hi_h[k]);
                 tw1 = pres_now_ms();
                 s_pres_shown++;
-                if (!gpu_present_frame_gamma(s_hi[k], s_hi_w[k], s_hi_h[k], 1))
+                InterlockedIncrement(&s_tot_shown);
+                if (!pacing_present(k))
                     Sleep(16);
                 s_pres_loops++;
+                InterlockedIncrement(&s_tot_loops);
                 s_pres_work += tw1 - tw0;
                 if (tw1 - tw0 > s_pres_work_max) s_pres_work_max = tw1 - tw0;
                 s_pres_present += pres_now_ms() - tw1;
@@ -1099,6 +1785,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             xbox_FramebufferApplyGamma(s_rgb, (size_t)s_fb_width * s_fb_height);
             if (gpu_present_active()) {
                 fps_overlay_draw(s_rgb, s_fb_width, s_fb_height);
+                menu_draw(s_rgb, s_fb_width, s_fb_height);
                 if (!gpu_present_frame_size(s_rgb, s_fb_width, s_fb_height))  /* vsync-paced, unless occluded */
                     Sleep(16);
             }
@@ -1146,15 +1833,22 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             static LONG f0;
             DWORD now = GetTickCount();
             if (now - t0 >= 1000) {
-                LONG f = s_flips;
+                LONG f = s_flips, shown = s_pres_shown;
                 wchar_t tb[128];
                 present_second(t0 ? f - f0 : 0, s_pres_shown, s_pres_loops, s_pres_work,
                                s_pres_work_max, s_pres_present);
                 s_pres_shown = s_pres_loops = 0;
                 s_pres_work = s_pres_work_max = s_pres_present = 0;
-                _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,
-                           t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0,
-                           (long)s_frame_draws);
+                /* FPS = the game's frames (60); above 60 (RECOMP_FPS) the
+                 * frames reaching the window are added as "shown". */
+                if (hf_on())
+                    _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld | shown: %ld", s_title,
+                               t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0, (long)s_frame_draws,
+                               (long)shown);
+                else
+                    _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,
+                               t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0,
+                               (long)s_frame_draws);
                 tb[127] = 0;
                 SetWindowTextW(hwnd, tb);
                 t0 = now; f0 = f;

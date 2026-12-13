@@ -1095,6 +1095,20 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
 /* ====================  POSIX backend  =================================== */
 /* ======================================================================== */
 
+#include <stdlib.h>
+/* RECOMP_FILE_TRACE=1: every file call of the POSIX backend on stderr as
+ * [FTRACE] lines (path, disposition, sizes, results). Read once. */
+static int ftrace_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FILE_TRACE");
+        on = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return on;
+}
+#define FTRACE(...) do { if (ftrace_on()) { fprintf(stderr, "  [FTRACE] " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
 /* Convert Xbox access mask + disposition to POSIX open() flags. */
 static int posix_open_flags(ACCESS_MASK access, ULONG disposition)
 {
@@ -1209,6 +1223,10 @@ int xbox_host_parent_exists(const xbox_host_char *host_path)
     return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+#ifndef STATUS_DIRECTORY_NOT_EMPTY
+#define STATUS_DIRECTORY_NOT_EMPTY ((NTSTATUS)0xC0000101L)
+#endif
+
 static NTSTATUS errno_to_status(int e)
 {
     switch (e) {
@@ -1222,6 +1240,72 @@ static NTSTATUS errno_to_status(int e)
         case ENFILE:  return STATUS_TOO_MANY_OPENED_FILES;
         default:      return STATUS_UNSUCCESSFUL;
     }
+}
+
+#ifndef STATUS_MEDIA_WRITE_PROTECTED
+#define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2L)
+#endif
+#ifndef STATUS_FILE_IS_A_DIRECTORY
+#define STATUS_FILE_IS_A_DIRECTORY ((NTSTATUS)0xC00000BAL)
+#endif
+#ifndef STATUS_NOT_A_DIRECTORY
+#define STATUS_NOT_A_DIRECTORY ((NTSTATUS)0xC0000103L)
+#endif
+
+/* ---- the game disc served from an image (xiso.c) ------------------------
+ * When the game folder is a disc image, D:\ paths translate to
+ * "<image>/<inside>" (kernel_path.c). Those are looked up in the image's
+ * index; a handle on one keeps the image's fd (for fstat/fstatvfs) plus the
+ * entry's offset, size and its own position (w32_handle_set_iso). The disc
+ * is read-only, as on the console. (SSX3-recomp PR #35) */
+#include "xiso.h"
+
+/* stat of the image file, shaped as the entry: its size, a file or a
+ * directory. Times are the image's. */
+static void iso_stat(int fd, int is_dir, unsigned long long size, struct stat *st)
+{
+    if (fd < 0 || fstat(fd, st) != 0)
+        memset(st, 0, sizeof *st);
+    st->st_size = (off_t)size;
+    st->st_mode = is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+    st->st_nlink = 1;
+}
+
+static NTSTATUS iso_create(PHANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
+                           const char *xbox_path, const char *host_path, int found,
+                           const xiso_entry *ie, ULONG CreateDisposition, ULONG CreateOptions)
+{
+    NTSTATUS st = STATUS_SUCCESS;
+    int fd;
+    if (CreateDisposition == XBOX_FILE_SUPERSEDE || CreateDisposition == XBOX_FILE_CREATE ||
+        CreateDisposition == XBOX_FILE_OVERWRITE || CreateDisposition == XBOX_FILE_OVERWRITE_IF)
+        st = found ? STATUS_MEDIA_WRITE_PROTECTED :
+             (CreateDisposition == XBOX_FILE_OVERWRITE ? STATUS_OBJECT_NAME_NOT_FOUND
+                                                       : STATUS_MEDIA_WRITE_PROTECTED);
+    else if (!found)
+        st = STATUS_OBJECT_NAME_NOT_FOUND;
+    else if ((CreateOptions & XBOX_FILE_DIRECTORY_FILE) && !ie->is_dir)
+        st = STATUS_NOT_A_DIRECTORY;
+    else if ((CreateOptions & XBOX_FILE_NON_DIRECTORY_FILE) && ie->is_dir)
+        st = STATUS_FILE_IS_A_DIRECTORY;
+    if (st == STATUS_SUCCESS) {
+        fd = open(xiso_path(xbox_XisoMounted()), O_RDONLY);
+        if (fd < 0)
+            st = STATUS_UNSUCCESSFUL;
+        else {
+            *FileHandle = w32_open_handle(fd, host_path);
+            w32_handle_set_iso(*FileHandle, ie->is_dir ? 2 : 1, ie->offset, ie->size, ie->node);
+        }
+    }
+    FTRACE("create '%s' -> image '%s' disp=%u opts=0x%X: 0x%08X", xbox_path ? xbox_path : "?", host_path,
+           (unsigned)CreateDisposition, (unsigned)CreateOptions, (unsigned)st);
+    if (IoStatusBlock) {
+        IoStatusBlock->Status = st;
+        IoStatusBlock->Information = st == STATUS_SUCCESS ? 1 : 0;   /* FILE_OPENED */
+    }
+    if (st != STATUS_SUCCESS && !found)
+        fprintf(stderr, "  [FILE] not on the disc image: '%s'\n", xbox_path ? xbox_path : host_path);
+    return st;
 }
 
 /* Translate an Xbox OBJECT_ATTRIBUTES path to a host path.
@@ -1277,6 +1361,14 @@ static NTSTATUS __stdcall nt_create_file(
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+
+    {
+        xiso_entry ie;
+        int il = xbox_XisoLookup(host_path, &ie);
+        if (il)
+            return iso_create(FileHandle, IoStatusBlock, get_xbox_path(ObjectAttributes), host_path,
+                              il > 0, &ie, CreateDisposition, CreateOptions);
     }
 
     int fd;
@@ -1386,6 +1478,9 @@ static NTSTATUS __stdcall nt_create_file(
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
     }
+    FTRACE("create '%s' disp=%u opts=0x%X access=0x%X: ok handle=%p info=%lu", host_path,
+           (unsigned)CreateDisposition, (unsigned)CreateOptions, (unsigned)DesiredAccess, *FileHandle,
+           IoStatusBlock ? (unsigned long)IoStatusBlock->Information : 0ul);
     XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %s -> handle=%p", host_path, *FileHandle);
     return STATUS_SUCCESS;
 }
@@ -1405,11 +1500,55 @@ NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_INVALID_HANDLE;
     }
 
-    overwrite_settle(fd);
-    if (ByteOffset && ByteOffset->QuadPart >= 0)
-        lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+    {
+        unsigned long long ioff, isize, *ipos;
+        int inode, ik = w32_handle_iso(FileHandle, &ioff, &isize, &inode, &ipos);
+        if (ik == 2) {
+            IoStatusBlock->Status = STATUS_INVALID_DEVICE_REQUEST;
+            IoStatusBlock->Information = 0;
+            return STATUS_INVALID_DEVICE_REQUEST;
+        }
+        if (ik == 1) {
+            xiso_entry e;
+            unsigned long long pos = (ByteOffset && ByteOffset->QuadPart >= 0)
+                                   ? (unsigned long long)ByteOffset->QuadPart : *ipos;
+            long long r;
+            e.offset = ioff; e.size = isize; e.is_dir = 0; e.node = inode;
+            r = xiso_pread(xbox_XisoMounted(), &e, Buffer, Length, pos);
+            FTRACE("read image %s off=%llu len=%u -> %lld", w32_handle_path(FileHandle), pos,
+                   (unsigned)Length, r);
+            if (r < 0) {
+                IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+                IoStatusBlock->Information = 0;
+                return STATUS_UNSUCCESSFUL;
+            }
+            *ipos = pos + (unsigned long long)r;
+            IoStatusBlock->Information = (ULONG_PTR)r;
+            if (r == 0 && Length > 0) {
+                IoStatusBlock->Status = STATUS_END_OF_FILE;
+                return STATUS_END_OF_FILE;
+            }
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            if (Event) SetEvent(Event);
+            return STATUS_SUCCESS;
+        }
+    }
 
-    ssize_t n = read(fd, Buffer, Length);
+    overwrite_settle(fd);
+    /* An explicit offset: one pread, as Windows passes it in the OVERLAPPED.
+     * lseek + read on a shared fd let two guest threads (loader and stream
+     * manager) swap positions between the calls. The file pointer still
+     * ends after the data, as on NT. (SSX3-recomp PR #33) */
+    ssize_t n;
+    if (ByteOffset && ByteOffset->QuadPart >= 0) {
+        n = pread(fd, Buffer, Length, (off_t)ByteOffset->QuadPart);
+        if (n >= 0)
+            lseek(fd, (off_t)ByteOffset->QuadPart + n, SEEK_SET);
+    } else {
+        n = read(fd, Buffer, Length);
+    }
+    FTRACE("read %s off=%lld len=%u -> %zd", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
+           ByteOffset ? (long long)ByteOffset->QuadPart : -1LL, (unsigned)Length, n);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1442,11 +1581,23 @@ NTSTATUS __stdcall xbox_NtWriteFile(
         return STATUS_INVALID_HANDLE;
     }
 
-    overwrite_settle(fd);
-    if (ByteOffset && ByteOffset->QuadPart >= 0)
-        lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+    if (w32_handle_iso(FileHandle, NULL, NULL, NULL, NULL)) {
+        IoStatusBlock->Status = STATUS_MEDIA_WRITE_PROTECTED;
+        IoStatusBlock->Information = 0;
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    }
 
-    ssize_t n = write(fd, Buffer, Length);
+    overwrite_settle(fd);
+    ssize_t n;
+    if (ByteOffset && ByteOffset->QuadPart >= 0) {   /* see NtReadFile */
+        n = pwrite(fd, Buffer, Length, (off_t)ByteOffset->QuadPart);
+        if (n >= 0)
+            lseek(fd, (off_t)ByteOffset->QuadPart + n, SEEK_SET);
+    } else {
+        n = write(fd, Buffer, Length);
+    }
+    FTRACE("write %s off=%lld len=%u -> %zd", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
+           ByteOffset ? (long long)ByteOffset->QuadPart : -1LL, (unsigned)Length, n);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1480,6 +1631,8 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     char host_path[MAX_PATH];
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    if (xbox_XisoLookup(host_path, NULL))
+        return STATUS_MEDIA_WRITE_PROTECTED;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", host_path);
     if (unlink(host_path) == 0) return STATUS_SUCCESS;
     if (rmdir(host_path)  == 0) return STATUS_SUCCESS;
@@ -1498,8 +1651,14 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
     if (fd < 0)
         return STATUS_INVALID_HANDLE;
 
+    FTRACE("queryinfo %s class=%d", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
+           (int)FileInformationClass);
     struct stat st;
-    if (FileInformationClass != XboxFilePositionInformation) {
+    unsigned long long iso_size = 0, *iso_pos = NULL;
+    int iso_kind = w32_handle_iso(FileHandle, NULL, &iso_size, NULL, &iso_pos);
+    if (iso_kind) {
+        iso_stat(fd, iso_kind == 2, iso_size, &st);
+    } else if (FileInformationClass != XboxFilePositionInformation) {
         /* Not for a position query: XAPI SetEndOfFile makes one before it
          * sets the end of file, and a pending overwrite must survive it. */
         overwrite_settle(fd);
@@ -1532,7 +1691,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         }
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            off_t pos = lseek(fd, 0, SEEK_CUR);
+            off_t pos = iso_pos ? (off_t)*iso_pos : lseek(fd, 0, SEEK_CUR);
             if (pos < 0) return STATUS_UNSUCCESSFUL;
             info->CurrentByteOffset.QuadPart = pos;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1571,6 +1730,27 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     if (fd < 0)
         return STATUS_INVALID_HANDLE;
 
+    FTRACE("setinfo %s class=%d", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
+           (int)FileInformationClass);
+    {
+        unsigned long long *ipos;
+        if (w32_handle_iso(FileHandle, NULL, NULL, NULL, &ipos)) {
+            if (FileInformationClass == XboxFilePositionInformation) {
+                PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
+                if (info->CurrentByteOffset.QuadPart < 0)
+                    return STATUS_INVALID_PARAMETER;
+                *ipos = (unsigned long long)info->CurrentByteOffset.QuadPart;
+                IoStatusBlock->Status = STATUS_SUCCESS;
+                return STATUS_SUCCESS;
+            }
+            if (FileInformationClass == XboxFileBasicInformation) {
+                IoStatusBlock->Status = STATUS_SUCCESS;
+                return STATUS_SUCCESS;
+            }
+            IoStatusBlock->Status = STATUS_MEDIA_WRITE_PROTECTED;
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
+    }
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
@@ -1626,7 +1806,14 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 const char* p = w32_handle_path(FileHandle);
                 if (p) {
                     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", p);
-                    unlink(p);
+                    /* A directory (XDeleteSaveGame removes the save's own
+                     * folder last) needs rmdir; unlink fails on it. (PR #33) */
+                    if (unlink(p) != 0 && rmdir(p) != 0) {
+                        FTRACE("delete-on-close %s: %s", p, strerror(errno));
+                        IoStatusBlock->Status = errno == ENOTEMPTY ? STATUS_DIRECTORY_NOT_EMPTY
+                                                                  : errno_to_status(errno);
+                        return IoStatusBlock->Status;
+                    }
                 }
             }
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1727,6 +1914,8 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
     (void)Length;
     if (!IoStatusBlock || !FsInformation)
         return STATUS_INVALID_PARAMETER;
+    FTRACE("queryvolume %s class=%d", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
+           (int)FsInformationClass);
 
     switch (FsInformationClass) {
         case XboxFileFsSizeInformation: {
@@ -1781,8 +1970,21 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
         return STATUS_INVALID_PARAMETER;
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    {
+        xiso_entry ie;
+        int il = xbox_XisoLookup(host_path, &ie);
+        if (il < 0)
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (il > 0) {
+            int ifd = open(xiso_path(xbox_XisoMounted()), O_RDONLY);
+            iso_stat(ifd, ie.is_dir, ie.size, &st);
+            if (ifd >= 0) close(ifd);
+            goto have_stat;
+        }
+    }
     if (stat(host_path, &st) != 0)
         return STATUS_OBJECT_NAME_NOT_FOUND;
+have_stat:
 
     unix_to_filetime(st.st_ctime, 0, &FileInformation->CreationTime);
     unix_to_filetime(st.st_atime, 0, &FileInformation->LastAccessTime);
@@ -1800,6 +2002,8 @@ typedef struct {
     HANDLE handle;
     DIR*   dir;
     char   pattern[64];
+    int    iso_on;           /* an enumeration of a disc-image directory */
+    int    iso_next;         /* its next child index */
 } DIR_CONTEXT;
 
 static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
@@ -1821,6 +2025,7 @@ void xbox_dir_context_drop(HANDLE FileHandle)
                 closedir(s_dir_contexts[i].dir);
             s_dir_contexts[i].dir = NULL;
             s_dir_contexts[i].handle = NULL;
+            s_dir_contexts[i].iso_on = 0;
         }
     }
     LeaveCriticalSection(&s_dir_cs);
@@ -1854,6 +2059,68 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         if (!ctx) { LeaveCriticalSection(&s_dir_cs); return STATUS_INSUFFICIENT_RESOURCES; }
         ctx->handle = FileHandle;
         ctx->dir = NULL;
+        ctx->iso_on = 0;
+    }
+
+    {
+        int inode, ik = w32_handle_iso(FileHandle, NULL, NULL, &inode, NULL);
+        if (ik == 1) {
+            LeaveCriticalSection(&s_dir_cs);
+            IoStatusBlock->Status = STATUS_INVALID_PARAMETER;
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (ik == 2) {
+            const char *hp = w32_handle_path(FileHandle);
+            const char *name;
+            xiso_entry ce;
+            struct stat cst;
+            if (RestartScan || !ctx->iso_on) {
+                ctx->iso_on = 1;
+                ctx->iso_next = 0;
+                if (FileName && FileName->Buffer && FileName->Length > 0) {
+                    USHORT n = FileName->Length;
+                    if (n >= sizeof(ctx->pattern)) n = sizeof(ctx->pattern) - 1;
+                    memcpy(ctx->pattern, FileName->Buffer, n);
+                    ctx->pattern[n] = '\0';
+                } else {
+                    strcpy(ctx->pattern, "*");
+                }
+            }
+            for (;;) {
+                name = xiso_child(xbox_XisoMounted(), inode, ctx->iso_next++, &ce);
+                if (!name) {
+                    FTRACE("querydir image %s pattern '%s': no more files", hp ? hp : "?", ctx->pattern);
+                    ctx->iso_on = 0;
+                    ctx->handle = NULL;
+                    LeaveCriticalSection(&s_dir_cs);
+                    IoStatusBlock->Status = STATUS_NO_MORE_FILES;
+                    return STATUS_NO_MORE_FILES;
+                }
+                if (fnmatch(ctx->pattern, name, FNM_CASEFOLD) == 0)
+                    break;
+            }
+            LeaveCriticalSection(&s_dir_cs);
+            FTRACE("querydir image %s pattern '%s': '%s'", hp ? hp : "?", ctx->pattern, name);
+            iso_stat(w32_handle_fd(FileHandle), ce.is_dir, ce.size, &cst);
+
+            PXBOX_FILE_DIRECTORY_INFORMATION ient = (PXBOX_FILE_DIRECTORY_INFORMATION)FileInformation;
+            ULONG ihdr = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
+            int inl = (int)strlen(name);
+            memset(ient, 0, Length);
+            unix_to_filetime(cst.st_ctime, 0, &ient->CreationTime);
+            unix_to_filetime(cst.st_atime, 0, &ient->LastAccessTime);
+            unix_to_filetime(cst.st_mtime, 0, &ient->LastWriteTime);
+            ient->ChangeTime = ient->LastWriteTime;
+            ient->EndOfFile.QuadPart = cst.st_size;
+            ient->AllocationSize.QuadPart = (cst.st_size + 4095) & ~4095LL;
+            ient->FileAttributes = mode_to_xbox_attrs(cst.st_mode);
+            ient->FileNameLength = inl;
+            if (inl > 0 && ihdr + (ULONG)inl <= Length)
+                memcpy(ient->FileName, name, inl);
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            IoStatusBlock->Information = ihdr + inl;
+            return STATUS_SUCCESS;
+        }
     }
 
     if (RestartScan || ctx->dir == NULL) {
@@ -1883,6 +2150,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     for (;;) {
         de = readdir(ctx->dir);
         if (!de) {
+            FTRACE("querydir %s pattern '%s': no more files", dpath ? dpath : "?", ctx->pattern);
             closedir(ctx->dir);
             ctx->dir = NULL;
             ctx->handle = NULL;
@@ -1896,6 +2164,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
             break;
     }
 
+    FTRACE("querydir %s pattern '%s': '%s'", dpath ? dpath : "?", ctx->pattern, de->d_name);
     char full[MAX_PATH];
     snprintf(full, sizeof(full), "%s/%s", dpath ? dpath : ".", de->d_name);
     if (stat(full, &st) != 0)

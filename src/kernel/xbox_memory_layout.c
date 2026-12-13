@@ -1644,9 +1644,8 @@ static DWORD WINAPI tick_count_thread(LPVOID unused)
     volatile uint32_t *tc = (volatile uint32_t *)((uintptr_t)XBOX_HOST(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT));
     (void)unused;
     /* 1 ms sleeps: the kernel timer thread sets timeBeginPeriod(1). */
-#ifdef _WIN32
+    /* On macOS the compat layer maps this to the interactive QoS class. */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-#endif
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         *tc = xbox_TickCountMs();
         Sleep(1);

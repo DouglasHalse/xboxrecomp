@@ -151,9 +151,8 @@ NTSTATUS __stdcall xbox_XeUnloadSection(PXBE_SECTION_HEADER Section)
  * else: SSX 3 dated its saves two hours early in CEST.
  *
  * Windows has all of it (GetTimeZoneInformation). POSIX hosts give the
- * offset in effect now and the zone names, not the rule: the bias is the
- * current offset with no daylight dates, which is right until the next
- * change of clocks during a run. */
+ * offsets and the zone names; the daylight dates are found by scanning
+ * this year for the isdst changes (from SSX3-recomp PR #33). */
 typedef struct { uint8_t month, day, dow, hour; } XboxTzDate;
 static struct {
     int32_t bias, std_bias, dlt_bias;
@@ -203,14 +202,53 @@ static void tz_init(void)
         tz_name4(s_tz.dlt_name, dn);
     }
 #else
+    /* POSIX: the same fields from the C library. The offsets come from
+     * tm_gmtoff; the DST dates from scanning this year hour by hour for the
+     * isdst changes, written the Win32 way (month, week of month 1-5 with 5 =
+     * last, day of week, local hour at the change: standard time going into
+     * DST, daylight time coming out). Without this a Mac or Linux host gave
+     * XAPI UTC, and SSX 3's saves showed the wrong time. */
     {
-        time_t now = time(NULL);
-        struct tm lt;
+        time_t now = time(NULL), t, start;
+        struct tm tm, prev;
+        long std_off = 0, dst_off = 0;
+        int have_std = 0, have_dst = 0;
+
         tzset();
-        if (localtime_r(&now, &lt))
-            s_tz.bias = (int32_t)(-lt.tm_gmtoff / 60);
+        localtime_r(&now, &tm);
+        tm.tm_mon = 0; tm.tm_mday = 1; tm.tm_hour = 0; tm.tm_min = 0; tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        start = mktime(&tm);
+        localtime_r(&start, &prev);
+        for (t = start; t < start + 367L * 86400L; t += 3600) {
+            localtime_r(&t, &tm);
+            if (tm.tm_isdst > 0) { dst_off = tm.tm_gmtoff; have_dst = 1; }
+            else                 { std_off = tm.tm_gmtoff; have_std = 1; }
+            if (t != start && (tm.tm_isdst > 0) != (prev.tm_isdst > 0)) {
+                static const int mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+                int y = tm.tm_year + 1900, mon = tm.tm_mon;
+                int dim = mdays[mon] + (mon == 1 && ((y % 4 == 0 && y % 100) || y % 400 == 0));
+                XboxTzDate d;
+                d.month = (uint8_t)(mon + 1);
+                d.day   = (uint8_t)(tm.tm_mday + 7 > dim ? 5 : (tm.tm_mday - 1) / 7 + 1);
+                d.dow   = (uint8_t)tm.tm_wday;
+                d.hour  = (uint8_t)((prev.tm_hour + 1) % 24);   /* the clock before the change */
+                if (tm.tm_isdst > 0) s_tz.dlt_date = d; else s_tz.std_date = d;
+            }
+            prev = tm;
+        }
+        if (!have_std) std_off = dst_off;
+        s_tz.bias = (int32_t)(-std_off / 60);
+        s_tz.std_bias = 0;
+        s_tz.dlt_bias = have_dst ? (int32_t)(-(dst_off - std_off) / 60) : 0;
         tz_name4(s_tz.std_name, tzname[0]);
         tz_name4(s_tz.dlt_name, tzname[1]);
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_XBOX,
+                 "time zone %s/%s: bias %d min, DST bias %d, DST %u/%u wd%u %u:00 -> std %u/%u wd%u %u:00",
+                 tzname[0] ? tzname[0] : "?", tzname[1] ? tzname[1] : "?",
+                 (int)s_tz.bias, (int)s_tz.dlt_bias,
+                 s_tz.dlt_date.month, s_tz.dlt_date.day, s_tz.dlt_date.dow, s_tz.dlt_date.hour,
+                 s_tz.std_date.month, s_tz.std_date.day, s_tz.std_date.dow, s_tz.std_date.hour);
     }
 #endif
 }
@@ -234,9 +272,24 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
 
     switch (ValueIndex) {
     case XC_LANGUAGE:
-        /* English = 1 */
+        /* The console's language (XGetLanguage): 1 English, 2 Japanese,
+         * 3 German, 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 Chinese,
+         * 9 Portuguese. RECOMP_LANGUAGE = that number or en/ja/de/fr/es/it/
+         * ko/zh/pt (the launchers' Language setting); English otherwise. */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = 1;
+            static const char *codes[] = {"en", "ja", "de", "fr", "es", "it", "ko", "zh", "pt"};
+            const char *e = getenv("RECOMP_LANGUAGE");
+            ULONG lang = 1;
+            int k;
+            if (e && *e) {
+                if (atoi(e) >= 1 && atoi(e) <= 9)
+                    lang = (ULONG)atoi(e);
+                else
+                    for (k = 0; k < 9; k++)
+                        if ((e[0] | 0x20) == codes[k][0] && (e[1] | 0x20) == codes[k][1])
+                            lang = (ULONG)(k + 1);
+            }
+            *(PULONG)Value = lang;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }

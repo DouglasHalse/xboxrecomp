@@ -632,6 +632,7 @@ void xbox_SetCrtLockTable(uint32_t table_va, uint32_t count);
 void xbox_SetDeferredIoApc(int on);
 
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+int     xbox_RtlEnterCriticalSectionNoWait(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 
@@ -1334,5 +1335,19 @@ int xbox_VblankAckHeld(void);
 #ifdef __cplusplus
 }
 #endif
+
+/* The emulated vblank's grid (kernel_bridge.c, vblank_grid.c). Host ms on
+ * the QPC clock. With RECOMP_VBLANK_SYNC=display a presenter reports each
+ * refresh of a fixed display and the grid locks onto them when the display
+ * runs at a multiple of 60 Hz; otherwise it is free at 60 Hz. */
+void   xbox_VblankDisplayRefresh(double when_ms, double period_ms);
+double xbox_VblankNearestEdgeMs(double t_ms);
+double xbox_VblankLastEdgeMs(void);
+int    xbox_VblankLocked(void);
+/* On a title's thread, around a frame-timer tick: the one-shot timer the
+ * tick re-arms fires on the vblank grid's next edge (kernel_set_timer). */
+void   xbox_KeSetTimerSnapToVblank(int on);
+/* The edge of the tick in progress on this thread (after ...SnapToVblank(1)). */
+double xbox_VblankTickEdgeMs(void);
 
 #endif /* XBOX_KERNEL_H */

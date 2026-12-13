@@ -12,6 +12,7 @@ set(KERNEL_SOURCES
     kernel_rtl.c
     kernel_memory.c
     kernel_file.c
+    xiso.c
     kernel_missing.c
     kernel_thread.c
     kernel_sync.c
@@ -34,6 +35,8 @@ set(KERNEL_SOURCES
     nv2a_flip_hold.c
     nv2a_vsh_interp.c
     nv2a_combiner.c
+    present_cadence.c
+    vblank_grid.c
 )
 
 add_library(xbox_kernel STATIC ${KERNEL_SOURCES})
@@ -51,7 +54,7 @@ if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/
     # include path that "platform/xbox_winnt.h" resolves against.
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
-elseif(EMSCRIPTEN OR ANDROID)
+elseif(EMSCRIPTEN OR APPLE OR ANDROID)
     # kernel_crypto.c is self-contained; nothing calls into OpenSSL.
     target_link_libraries(xbox_kernel PUBLIC platform)
 else()

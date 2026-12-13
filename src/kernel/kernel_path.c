@@ -752,6 +752,8 @@ const char *xbox_game_dir(void)
 #include <dirent.h>
 #include <strings.h>
 
+#include "xiso.h"
+
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
 static char s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
@@ -854,19 +856,11 @@ static void fold_case(char *path, size_t keep)
         comp = end + 1;
     }
 }
-/* The mods layer's file test wants the candidate's real case; fold_case()
- * already does that for a whole absolute path. */
-static void fix_path_case(char *path)
-{
-    fold_case(path, 0);
-}
-
-
 /* For xbox_mods_lookup: the candidate's case fixed as for game files, then a file test. */
 static int posix_file_exists(char *path)
 {
     struct stat st;
-    fix_path_case(path);
+    fold_case(path, 0);   /* v0.18's case folding (each component as the disc has it) */
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
@@ -977,6 +971,13 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
         }
     }
 
+    /* The game folder is a disc image (xiso.c, PR #35): D:\ is served from
+     * it, read-only. The title's saves already go to s_user_dir (the save
+     * dir or RECOMP_SAVE_DIR), never into the game folder. */
+    if (xbox_XisoMount(s_game_dir))
+        xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "game disc image mounted: %s (saves in %s)",
+                 s_game_dir, s_user_dir);
+
     s_initialized = TRUE;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s, user data=%s",
              s_game_dir, s_save_dir, s_user_dir);
@@ -1066,7 +1067,8 @@ translate:
             while (n > 1 && host_path_buf[n - 1] == '/')
                 host_path_buf[--n] = '\0';
         }
-        fold_case(host_path_buf, strlen(base_dir));
+        if (base_dir != s_game_dir || !xbox_XisoMounted())
+            fold_case(host_path_buf, strlen(base_dir));   /* image lookups ignore case already */
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         /* As the Win32 backend does: the bridge reads back the host path

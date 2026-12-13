@@ -58,6 +58,21 @@ void xbox_FramebufferApplyGamma(uint32_t *px, size_t n)
     }
 }
 
+/* Copy with the ramp applied (one pass instead of memcpy + ApplyGamma). */
+void xbox_FramebufferGammaCopy(uint32_t *dst, const uint32_t *src, size_t n)
+{
+    size_t i;
+    if (!s_lut_on) {
+        memcpy(dst, src, n * 4);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t c = src[i];
+        dst[i] = (c & 0xFF000000u) | ((uint32_t)s_lut[0][(c >> 16) & 0xFF] << 16)
+               | ((uint32_t)s_lut[1][(c >> 8) & 0xFF] << 8) | s_lut[2][c & 0xFF];
+    }
+}
+
 /* The ramp as 256 B8G8R8A8 texels (identity without one), for a presenter
  * that applies it on the GPU; returns its change serial. */
 unsigned xbox_FramebufferGammaTexels(uint32_t *out256)

@@ -5,6 +5,7 @@ add_library(xbox_video STATIC
     fb_present.c
     fb_gamma.c
     ui_overlay.c            # the port's own screens, drawn over the frame
+    frame_vblank.c
 )
 target_include_directories(xbox_video PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -18,7 +19,7 @@ if(TARGET xbox_d3d8)
 endif()
 if(WIN32)
     # gpu_present.c: the framebuffer window's D3D11 presenter.
-    target_sources(xbox_video PRIVATE gpu_present.c)
+    target_sources(xbox_video PRIVATE gpu_present.c dxgi_vblank.c)
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                           d3d11 dxgi dxguid d3dcompiler)
 elseif(EMSCRIPTEN)
