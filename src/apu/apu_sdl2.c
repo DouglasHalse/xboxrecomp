@@ -75,6 +75,103 @@ static int16_t   g_rs[RS_MAX_FRAMES * 2];
  * RECOMP_AUDIO_BUF_COUNT. */
 static int       g_target_frames;
 
+/* Post-resampler tap (RECOMP_AUDIO_WAV_OUT): what the device queue is handed
+ * after the drift servo, next to the pre-servo dump apu_wav.c writes. The two
+ * files differ only by the servo, so a noise in one and not the other is the
+ * servo's own contribution. Only diagnostic builds set it. Writes happen on
+ * the APU frame thread; the close runs after the audio thread is gone. */
+static FILE    *s_out_fp;
+static uint64_t s_out_frames;
+static uint64_t s_out_cap;          /* 0 = uncapped */
+static uint64_t s_out_refresh;
+
+static void out_le16(uint8_t *p, unsigned v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
+static void out_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void out_header(void)
+{
+    uint8_t h[44];
+    uint32_t data = (uint32_t)(s_out_frames * SDLA_CHANNELS * 2);
+
+    memcpy(h, "RIFF", 4); out_le32(h + 4, 36u + data);
+    memcpy(h + 8, "WAVEfmt ", 8); out_le32(h + 16, 16); out_le16(h + 20, 1);
+    out_le16(h + 22, SDLA_CHANNELS); out_le32(h + 24, SDLA_SAMPLE_RATE);
+    out_le32(h + 28, SDLA_SAMPLE_RATE * SDLA_CHANNELS * 2);
+    out_le16(h + 32, SDLA_CHANNELS * 2); out_le16(h + 34, 16);
+    memcpy(h + 36, "data", 4); out_le32(h + 40, data);
+    fseek(s_out_fp, 0, SEEK_SET);
+    fwrite(h, 1, sizeof h, s_out_fp);
+    fseek(s_out_fp, 0, SEEK_END);
+}
+
+static void out_close(void)
+{
+    if (!s_out_fp)
+        return;
+    out_header();
+    fclose(s_out_fp);
+    s_out_fp = NULL;
+    fprintf(stderr, "[AUDIO-WAV] closed out tap: %.2f s\n",
+            (double)s_out_frames / SDLA_SAMPLE_RATE);
+}
+
+static void out_atexit(void) { out_close(); }
+
+static void out_open(const char *path, double secs)
+{
+    if (!path || !*path || s_out_fp)
+        return;
+    s_out_fp = fopen(path, "wb");
+    if (!s_out_fp) {
+        fprintf(stderr, "[AUDIO-WAV] cannot open %s\n", path);
+        return;
+    }
+    s_out_frames = 0;
+    s_out_cap = secs > 0 ? (uint64_t)(secs * SDLA_SAMPLE_RATE + 0.5) : 0;
+    s_out_refresh = SDLA_SAMPLE_RATE;
+    out_header();
+    atexit(out_atexit);
+    fprintf(stderr, "[AUDIO-WAV] writing %s (post-resampler, 48000 Hz s16 stereo%s)\n",
+            path, s_out_cap ? ", capped" : "");
+}
+
+static void out_write(const int16_t *samples, int count)
+{
+    uint8_t buf[1024 * SDLA_CHANNELS * 2];
+
+    if (!s_out_fp || !samples || count <= 0)
+        return;
+    while (s_out_fp && count > 0) {
+        int n = count > 1024 ? 1024 : count, i;
+        if (s_out_cap && s_out_frames + (uint64_t)n > s_out_cap)
+            n = (int)(s_out_cap - s_out_frames);
+        for (i = 0; i < n * SDLA_CHANNELS; i++) {
+            buf[2 * i] = (uint8_t)samples[i];
+            buf[2 * i + 1] = (uint8_t)((uint16_t)samples[i] >> 8);
+        }
+        fwrite(buf, (size_t)SDLA_CHANNELS * 2, (size_t)n, s_out_fp);
+        s_out_frames += (uint64_t)n;
+        samples += n * SDLA_CHANNELS;
+        count -= n;
+        if (s_out_cap && s_out_frames >= s_out_cap) {
+            out_close();
+            break;
+        }
+        if (s_out_frames >= s_out_refresh) {
+            out_header();
+            s_out_refresh = s_out_frames + SDLA_SAMPLE_RATE;
+        }
+    }
+}
+
 static int env_int(const char *name, int def, int lo, int hi)
 {
     const char *e = getenv(name);
@@ -173,6 +270,24 @@ int xa2_init(void)
         g_num_bufs = n;
     }
 
+    {
+        /* What the device actually took. A HAL that hands back 44.1 kHz (or a
+         * different format) makes SDL resample, which is a noise source of its
+         * own and is invisible without this line. */
+        int converts = have.freq != SDLA_SAMPLE_RATE
+                    || have.format != AUDIO_S16SYS
+                    || have.channels != SDLA_CHANNELS;
+        const char *o = getenv("RECOMP_AUDIO_WAV_OUT");
+        const char *secs = getenv("RECOMP_AUDIO_WAV_SECS");
+
+        fprintf(stderr, "[SDL2] device: %s %d Hz, %d ch, fmt 0x%04X, %d-sample buffers%s\n",
+                SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
+                have.freq, have.channels, (unsigned)have.format, have.samples,
+                converts ? " (SDL converts)" : "");
+        if (o && *o)
+            out_open(o, secs ? atof(secs) : 0.0);
+    }
+
     g_frames_written = 0;
     g_samples_queued = 0;
     g_dry = 0;
@@ -195,6 +310,7 @@ void xa2_shutdown(void)
         SDL_CloseAudioDevice(g_dev);
         g_dev = 0;
     }
+    out_close();
     if (g_audio_opened) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         g_audio_opened = 0;
@@ -260,6 +376,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     }
 
     if (num_samples <= 0) return 0;
+    out_write(samples, num_samples);
     if (SDL_QueueAudio(g_dev, samples,
                        (Uint32)num_samples * SDLA_CHANNELS * sizeof(int16_t)) != 0) {
         fprintf(stderr, "[SDL2] SDL_QueueAudio failed: %s\n", SDL_GetError());
