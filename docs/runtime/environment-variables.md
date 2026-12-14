@@ -155,6 +155,9 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 | `RECOMP_APU_MIXDOWN_ALL` | on | `0` limits the mixdown. | `apu_dsp.c` |
 | `RECOMP_APU_DSP_ACK` | auto | DSP doorbell acknowledgement: `auto` derives it, `0`/`off` disables, or a list of addresses. | `apu_dsp.c` |
 | `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | built-in | Device buffer count and size. | `apu_sdl2.c`, `apu_xaudio2.c` |
+| `RECOMP_AUDIO_QUEUE_MS=N` | off | Queue depth in milliseconds of audio; the buffer count that reaches it is derived from the buffer the device granted. | `apu_sdl2.c` |
+| `RECOMP_AUDIO_RESAMPLE` | off | `1`: the drift servo resamples by up to 0.4% to hold the queue at its target whatever the device clock does (Android sets it). | `apu_servo.c` |
+| `RECOMP_AUDIO_TARGET_FRAMES=N` | band middle | Queue depth in frames the servo steers to; the default is the middle of the pacer's 1:1 band. | `apu_servo.c` |
 
 ## Input
 

@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(apu_servo_test C)
+set(CMAKE_C_STANDARD 11)
+# apu_servo.c is self-contained; compile it in rather than build the runtime.
+add_executable(apu_servo_test test_main.c ../../src/apu/apu_servo.c)
+target_include_directories(apu_servo_test PRIVATE ../../src/apu)
+if(NOT MSVC)
+    target_link_libraries(apu_servo_test PRIVATE m)
+endif()
+enable_testing()
+add_test(NAME apu_servo COMMAND apu_servo_test)

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "apu_xaudio2.h"
+#include "apu_servo.h"
 
 #if !defined(_WIN32)
 
@@ -59,20 +60,17 @@ static int64_t   g_underrun_logged_ms;
  * clock and is frame-locked; the device runs on its own crystal. Nothing else
  * in the path reconciles the two: a device faster by 100 ppm empties the queue
  * every few minutes (a crackle each time), a slower one rides the high mark and
- * holds the extra latency forever. This resamples by a fraction of a percent,
- * steered by how far the queue sits from the target, which is the only way to
- * remove the difference without a click. */
+ * holds the extra latency forever. apu_servo.c resamples by a fraction of a
+ * percent, steered by how far the queue sits from its target, which is the
+ * only way to remove the difference without a click. */
 #define RS_MAX_FRAMES 8192
 static int       g_servo = -1;
-static double    g_rate = 1.0;
-static double    g_phase;
-static int16_t   g_prev[2];
-static int16_t   g_ext[RS_MAX_FRAMES * 2];
+static ApuServo  g_rsv;
 static int16_t   g_rs[RS_MAX_FRAMES * 2];
 /* RECOMP_AUDIO_TARGET_FRAMES: where the servo holds the queue. 0 keeps the
- * one-buffer target (what the port shipped); the pacer's marks were sized for
- * the device buffer, so a target above one buffer only holds with a raised
- * RECOMP_AUDIO_BUF_COUNT. */
+ * middle of the pacer's 1:1 band (apu_servo_default_target): a target below
+ * the band makes the servo and the pacer pull against each other and holds
+ * the resampler at its rate limit, which is what the 512-frame default did. */
 static int       g_target_frames;
 
 /* Post-resampler tap (RECOMP_AUDIO_WAV_OUT): what the device queue is handed
@@ -271,6 +269,15 @@ int xa2_init(void)
     }
 
     {
+        double span = (double)g_buf_samples * g_num_bufs;
+        double target = g_target_frames > 0
+                      ? (double)g_target_frames
+                      : apu_servo_default_target(g_buf_samples, g_num_bufs,
+                                                 256 /* MIXER_FRAME_SAMPLES */);
+        apu_servo_init(&g_rsv, target, span);
+    }
+
+    {
         /* What the device actually took. A HAL that hands back 44.1 kHz (or a
          * different format) makes SDL resample, which is a noise source of its
          * own and is invisible without this line. */
@@ -299,6 +306,9 @@ int xa2_init(void)
             driver ? driver : "?", SDLA_SAMPLE_RATE, g_num_bufs, g_buf_samples,
             1000.0 * g_num_bufs * g_buf_samples / SDLA_SAMPLE_RATE,
             driver && !strcmp(driver, "dummy") ? " [silent: no device output]" : "");
+    if (g_servo == 1)
+        fprintf(stderr, "[SDL2] servo: holds the queue at %.0f frames of %d, resampling within +-0.4%%\n",
+                g_rsv.target, g_buf_samples * g_num_bufs);
     return 1;
 }
 
@@ -337,41 +347,11 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
 
     queued = (int)(SDL_GetQueuedAudioSize(g_dev) / (SDLA_CHANNELS * sizeof(int16_t)));
 
-    if (g_servo == 1 && num_samples + 1 <= RS_MAX_FRAMES) {
-        /* The target is the device's own buffer unless the run asked for a
-         * deeper queue. The error moves the playback rate by at most 0.4%,
-         * and the rate itself slews, so the pitch never jumps. */
-        int    target = g_target_frames > 0 ? g_target_frames : g_buf_samples;
-        int    span   = g_buf_samples * g_num_bufs;
-        double err    = (double)(queued - target) / (double)(span > 0 ? span : 1);
-        double want   = 1.0 + err * 4.0 * 0.001;
-        int    total  = num_samples + 1;
-        int    out    = 0;
-        double p;
-
-        if (want < 0.996) want = 0.996;
-        if (want > 1.004) want = 1.004;
-        g_rate += (want - g_rate) * 0.05;
-
-        g_ext[0] = g_prev[0];
-        g_ext[1] = g_prev[1];
-        memcpy(g_ext + 2, samples, (size_t)num_samples * SDLA_CHANNELS * sizeof(int16_t));
-
-        p = g_phase;
-        while (p < total - 1 && out < RS_MAX_FRAMES) {
-            int    i = (int)p;
-            double f = p - i;
-            g_rs[out * 2]     = (int16_t)(g_ext[i * 2]     * (1.0 - f) + g_ext[i * 2 + 2] * f);
-            g_rs[out * 2 + 1] = (int16_t)(g_ext[i * 2 + 1] * (1.0 - f) + g_ext[i * 2 + 3] * f);
-            out++;
-            p += g_rate;
-        }
-        g_phase = p - (total - 1);
-        if (g_phase < 0.0 || g_phase >= 1.0) g_phase = 0.0;
-        g_prev[0] = samples[(num_samples - 1) * 2];
-        g_prev[1] = samples[(num_samples - 1) * 2 + 1];
-
-        samples     = g_rs;
+    if (g_servo == 1 && num_samples <= APU_SERVO_MAX_IN) {
+        int out = apu_servo_run(&g_rsv, samples, num_samples, queued,
+                                g_rs, RS_MAX_FRAMES);
+        if (out <= 0) return 0;
+        samples = g_rs;
         num_samples = out;
     }
 
@@ -402,7 +382,7 @@ int xa2_get_buffer_count(void)
  * the servo engaged at all. */
 double xa2_servo_rate(void)
 {
-    return g_servo == 1 ? g_rate : 0.0;
+    return g_servo == 1 ? g_rsv.rate : 0.0;
 }
 
 /* Samples queued and not yet pulled by the device thread. The device holds
