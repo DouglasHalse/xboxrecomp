@@ -16,6 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/prctl.h>
+#endif
 
 /* ============================================================================
  * Thread Start Wrapper
@@ -33,6 +36,10 @@ typedef struct _XBOX_THREAD_START_INFO {
 static DWORD WINAPI xbox_thread_wrapper(LPVOID lpParameter)
 {
     XBOX_THREAD_START_INFO info = *(XBOX_THREAD_START_INFO*)lpParameter;
+
+#if !defined(_WIN32)
+    prctl(PR_SET_NAME, "guest", 0, 0, 0);   /* /proc/self/task/<tid>/comm: the [PERF] budget */
+#endif
 
     /* Free the start info before calling the routine - the routine may
      * never return (calling PsTerminateSystemThread instead) */
