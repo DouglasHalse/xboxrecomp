@@ -679,8 +679,10 @@ static void *fb_thread(void *unused)
          * renderer takes the window as Vulkan, so ask for one (the SDL
          * renderer path makes its own GL surface on the window below). */
         const char *gpu = getenv("RECOMP_GPU");
+        const char *pr = getenv("RECOMP_VK_PRESENT");
         extern const XbVkPresent *xbox_vk_present;
-        if ((!gpu || (strcmp(gpu, "sw") && strcmp(gpu, "0"))) && xbox_vk_present != NULL)
+        if ((!gpu || (strcmp(gpu, "sw") && strcmp(gpu, "0"))) && xbox_vk_present != NULL
+            && (!pr || strcmp(pr, "0")))
             wflags |= SDL_WINDOW_VULKAN;
     }
 #endif
