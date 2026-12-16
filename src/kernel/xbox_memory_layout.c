@@ -20,6 +20,7 @@
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
+#include "platform/host_time.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1674,17 +1675,23 @@ static DWORD WINAPI tick_count_thread(LPVOID unused)
 static DWORD WINAPI nv2a_reg_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
-    unsigned spin = 0;
     LARGE_INTEGER freq, now, last;
     LONGLONG idle_ticks;
     const char *e = getenv("RECOMP_ACK_IDLE_US");
-    /* Spinning flat out kept a whole core busy for a handful of kickoffs a
-     * frame. Spin only while kickoffs are coming (within RECOMP_ACK_IDLE_US,
-     * default 2000 us, of the last one); after that sleep 1 ms at a time.
-     * The first kickoff after a quiet spell then waits up to ~1 ms (the
-     * clock runs at 1 ms resolution, timeBeginPeriod). 0 = always spin. */
+    const char *es = getenv("RECOMP_ACK_SLEEP_US");
+    long sleep_us = es ? atol(es) : 200;
+    /* Spin only while kickoffs are coming (within RECOMP_ACK_IDLE_US of the
+     * last one); after that wait in RECOMP_ACK_SLEEP_US chunks. The window
+     * was 2000 us and a race never had kickoffs that close: they are ~55/s,
+     * so the next one was 16 ms away and the thread spun for nothing after
+     * every ack (the in-app sampler on the S24 put 12.5% of the process
+     * here, 93% of it in sched_yield). 50 us still answers a burst inside
+     * one kickoff at once. The wait is 200 us rather than Sleep(1): the
+     * title's KickOff spins on the bit this answers, and a 1 ms sleep put
+     * 15% of the process into that spin (sub_00234A10) against 1.3% when
+     * the thread spun flat out. 0 = always spin. */
     QueryPerformanceFrequency(&freq);
-    idle_ticks = freq.QuadPart * (e ? atoi(e) : 2000) / 1000000;
+    idle_ticks = freq.QuadPart * (e ? atoi(e) : 50) / 1000000;
     QueryPerformanceCounter(&last);
 
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
@@ -1708,12 +1715,16 @@ static DWORD WINAPI nv2a_reg_ack_thread(LPVOID param)
             if ((*r & NV2A_IDLE[i].idle_mask) != NV2A_IDLE[i].idle_mask)
                 *r |= NV2A_IDLE[i].idle_mask;
         }
-        if (++spin & 63)
+        QueryPerformanceCounter(&now);
+        if (idle_ticks > 0 && now.QuadPart - last.QuadPart > idle_ticks) {
+#ifdef _WIN32
+            (void)sleep_us;
+            Sleep(1);               /* quiet: the bits are checked once a ms */
+#else
+            xbox_HostSleepNs((uint64_t)(sleep_us > 0 ? sleep_us : 200) * 1000u);
+#endif
+        } else
             YieldProcessor();
-        else {
-            QueryPerformanceCounter(&now);
-            Sleep(idle_ticks > 0 && now.QuadPart - last.QuadPart > idle_ticks ? 1 : 0);
-        }
     }
     return 0;
 }
@@ -1721,7 +1732,23 @@ static DWORD WINAPI nv2a_reg_ack_thread(LPVOID param)
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
+    int thr_idle;
+#ifndef _WIN32
+    LARGE_INTEGER qf, qidle;        /* when this loop last had something to do */
+    LONGLONG exec_idle_ticks;
+    long exec_sleep_us;
+    {
+        const char *e = getenv("RECOMP_EXEC_IDLE_US");
+        const char *s = getenv("RECOMP_EXEC_SLEEP_US");
+        QueryPerformanceFrequency(&qf);
+        exec_idle_ticks = e ? atoi(e) : 300;    /* yield grace before sleeping; 0 = yield every pass */
+        exec_sleep_us = s ? atol(s) : 200;      /* idle wait chunk */
+        exec_idle_ticks = qf.QuadPart * exec_idle_ticks / 1000000;
+    }
+    QueryPerformanceCounter(&qidle);
+#endif
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+        thr_idle = 0;
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
          * which is how the title feels the console's FLIP_STALL. Nothing is
@@ -1804,6 +1831,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     idle_since = 0;
                 }
                 *get = get_va & 0x0FFFFFFFu;
+                thr_idle = (get_va == put_va) && !flip_held;
                 /* Idle wake. D3D's blocking fence wait checks that the GPU is
                  * far behind, then patches NO_OPERATION(5) in at the fence's
                  * position and sleeps until that NOP's software method wakes
@@ -1963,7 +1991,31 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * millisecond unit, so the rate matches. */
         *(volatile uint32_t *)((uintptr_t)XBOX_HOST(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)) = xbox_TickCountMs();
 
-        Sleep(0);  /* yield; the waiter is spinning on another core */
+        /* Nothing at PUT to execute: spin-yielding here burned a core for
+         * nothing (the in-app sampler on the S24: 23% sched_yield + 19% clock
+         * reads on this thread). Yield for RECOMP_EXEC_IDLE_US (300 us) to
+         * catch a follow-up batch, then wait RECOMP_EXEC_SLEEP_US (200 us)
+         * a pass. Not a 1 ms sleep: a 1 ms wake delay let the title's frame
+         * slip a vblank now and then (597 frames per 10 s against 600). The
+         * flip hold (RECOMP_FLIP_PACING) and the non-async walk keep the
+         * yield loop. */
+        if (thr_idle) {
+#ifdef _WIN32
+            Sleep(0);               /* no sub-ms sleep here: a 1 ms wake cost frames */
+#else
+            LARGE_INTEGER n;
+            QueryPerformanceCounter(&n);
+            if (exec_idle_ticks > 0 && n.QuadPart - qidle.QuadPart > exec_idle_ticks)
+                xbox_HostSleepNs((uint64_t)(exec_sleep_us > 0 ? exec_sleep_us : 200) * 1000u);
+            else
+                Sleep(0);
+#endif
+        } else {
+#ifndef _WIN32
+            QueryPerformanceCounter(&qidle);
+#endif
+            Sleep(0);  /* yield; the waiter is spinning on another core */
+        }
     }
     return 0;
 }
