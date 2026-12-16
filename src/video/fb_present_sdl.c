@@ -670,6 +670,20 @@ static void *fb_thread(void *unused)
     double t0 = 0;
     int f0 = 0, shown_new = 0;
     int vk_mode = 0;
+#if defined(__ANDROID__)
+    Uint32 wflags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    {
+        /* A Vulkan window: SDL's Android window makes an EGL surface by
+         * default, and vkCreateAndroidSurfaceKHR on the same ANativeWindow
+         * then fails with VK_ERROR_NATIVE_WINDOW_IN_USE_KHR. The port's
+         * renderer takes the window as Vulkan, so ask for one (the SDL
+         * renderer path makes its own GL surface on the window below). */
+        const char *gpu = getenv("RECOMP_GPU");
+        extern const XbVkPresent *xbox_vk_present;
+        if ((!gpu || (strcmp(gpu, "sw") && strcmp(gpu, "0"))) && xbox_vk_present != NULL)
+            wflags |= SDL_WINDOW_VULKAN;
+    }
+#endif
 
     (void)unused;
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
@@ -712,7 +726,15 @@ static void *fb_thread(void *unused)
         win = SDL_CreateWindow("Xbox Recomp - Framebuffer",
                                usable.x + (usable.w - ww) / 2, usable.y + (usable.h - wh) / 2,
                                ww, wh,
+#if defined(__ANDROID__)
+                               /* SDL's Android window makes an EGL surface by default,
+                                * which then refuses vkCreateAndroidSurfaceKHR
+                                * (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR): a Vulkan window it
+                                * leaves alone. */
+                               wflags);
+#else
                                SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+#endif
     }
 #if defined(__ANDROID__)
     if (win) {
