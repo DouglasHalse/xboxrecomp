@@ -101,4 +101,8 @@ typedef struct {
 
 void nv2a_exec_set_backend(const Nv2aExecBackend *b);
 
+/* Called at every presented frame when no backend is installed (software
+ * rasteriser); NULL unsets. */
+void nv2a_exec_set_sw_flip_hook(void (*fn)(void));
+
 #endif

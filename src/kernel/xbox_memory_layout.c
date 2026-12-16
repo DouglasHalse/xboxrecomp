@@ -28,6 +28,7 @@
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #include <sys/mman.h>   /* layout_take_over, before its first use */
+#include <sys/prctl.h>   /* thread names for /proc/self/task/<tid>/comm */
 #endif
 
 /* TEMP DIAG: a trace file, so a hang inside init can be placed. */
@@ -1675,6 +1676,9 @@ static DWORD WINAPI tick_count_thread(LPVOID unused)
 static DWORD WINAPI nv2a_reg_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
+#ifndef _WIN32
+    prctl(PR_SET_NAME, "reg-ack", 0, 0, 0);
+#endif
     LARGE_INTEGER freq, now, last;
     LONGLONG idle_ticks;
     const char *e = getenv("RECOMP_ACK_IDLE_US");
@@ -1733,6 +1737,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
     int thr_idle;
+#ifndef _WIN32
+    prctl(PR_SET_NAME, "exec", 0, 0, 0);
+#endif
 #ifndef _WIN32
     LARGE_INTEGER qf, qidle;        /* when this loop last had something to do */
     LONGLONG exec_idle_ticks;

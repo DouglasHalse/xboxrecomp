@@ -2458,6 +2458,15 @@ void nv2a_exec_set_backend(const Nv2aExecBackend *b)
     s_xbackend = b;
 }
 
+/* Presented with no renderer backend installed (the software rasteriser):
+ * the port's per-frame timer hangs on this. */
+static void (*s_sw_flip_hook)(void);
+
+void nv2a_exec_set_sw_flip_hook(void (*fn)(void))
+{
+    s_sw_flip_hook = fn;
+}
+
 static void backend_target(Nv2aTarget *t)
 {
     t->color_offset = dma_resolve(s_gpu.color_offset);
@@ -5495,6 +5504,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 xbox_FramebufferWindowSet(dma_resolve(done), pitch);
                 xbox_FramebufferWindowSetAA(s_gpu.aa_sy > 1.5f ? 2 : 1);
                 xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
+                if (!s_xbackend && s_sw_flip_hook)
+                    s_sw_flip_hook();
             }
         }
         {
