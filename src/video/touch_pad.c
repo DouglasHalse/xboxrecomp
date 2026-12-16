@@ -975,9 +975,11 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
     float px, py;
     int index, dirty = 0;
 
-    if (!s_enabled || !ren)
+    if (!s_enabled)
         return;
-    if (s_win_w <= 0 || s_win_h <= 0) {
+    if (!ren && (s_win_w <= 0 || s_win_h <= 0))
+        return;
+    if ((s_win_w <= 0 || s_win_h <= 0) && ren) {
         SDL_GetRendererOutputSize(ren, &s_win_w, &s_win_h);
         if (s_win_w <= 0 || s_win_h <= 0)
             return;
@@ -1155,6 +1157,216 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
         default:
             return;
     }
+}
+
+/* ---- Vulkan overlay geometry --------------------------------------------
+ * The same layout and look as draw_control, emitted as triangle lists for the
+ * swapchain present path (no SDL_Renderer there). Vertex = XbVkOvlVert
+ * (vk_present.h): x, y, u, v, r, g, b, a. */
+
+typedef struct { float x, y, u, v, r, g, b, a; } OvlV;
+
+static OvlV *s_ov_tex, *s_ov_sol;
+static int s_n_tex, s_c_tex, s_n_sol, s_c_sol;
+
+static OvlV *ovl_room(OvlV **v, int *n, int *cap, int count)
+{
+    OvlV *p;
+    if (*cap - *n < count) {
+        int nc = *cap ? *cap * 2 : 512;
+        while (nc - *n < count)
+            nc *= 2;
+        p = (OvlV *)realloc(*v, (size_t)nc * sizeof **v);
+        if (!p)
+            return NULL;
+        *v = p; *cap = nc;
+    }
+    p = *v + *n;
+    *n += count;
+    return p;
+}
+
+static void ovl_set(OvlV *p, float x, float y, float u, float v, SDL_Color c)
+{
+    p->x = x; p->y = y; p->u = u; p->v = v;
+    p->r = c.r / 255.0f; p->g = c.g / 255.0f; p->b = c.b / 255.0f; p->a = c.a / 255.0f;
+}
+
+static void ovl_disc(float cx, float cy, float r, SDL_Color col)
+{
+    float x0 = cx - r, y0 = cy - r, x1 = cx + r, y1 = cy + r;
+    OvlV *p = ovl_room(&s_ov_tex, &s_n_tex, &s_c_tex, 6);
+    if (!p) return;
+    ovl_set(&p[0], x0, y0, 0, 0, col); ovl_set(&p[1], x1, y0, 1, 0, col);
+    ovl_set(&p[2], x1, y1, 1, 1, col);
+    ovl_set(&p[3], x0, y0, 0, 0, col); ovl_set(&p[4], x1, y1, 1, 1, col);
+    ovl_set(&p[5], x0, y1, 0, 1, col);
+}
+
+static void ovl_line(float x0, float y0, float x1, float y1, SDL_Color col)
+{
+    float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy), nx, ny;
+    OvlV *p;
+    if (len < 0.0001f)
+        return;
+    nx = -dy / len * 0.5f; ny = dx / len * 0.5f;
+    p = ovl_room(&s_ov_sol, &s_n_sol, &s_c_sol, 6);
+    if (!p) return;
+    ovl_set(&p[0], x0 + nx, y0 + ny, 0, 0, col); ovl_set(&p[1], x1 + nx, y1 + ny, 0, 0, col);
+    ovl_set(&p[2], x1 - nx, y1 - ny, 0, 0, col);
+    ovl_set(&p[3], x0 + nx, y0 + ny, 0, 0, col); ovl_set(&p[4], x1 - nx, y1 - ny, 0, 0, col);
+    ovl_set(&p[5], x0 - nx, y0 - ny, 0, 0, col);
+}
+
+static void ovl_ring(float cx, float cy, float r, SDL_Color col)
+{
+    int i;
+    float thickness = r * 0.025f < 1.0f ? 1.0f : r * 0.025f;
+    float prev_x = 0.0f, prev_y = 0.0f;
+    for (i = 0; i <= SEGMENTS; i++) {
+        float a = (float)i * 6.2831853f / (float)SEGMENTS;
+        float x = cx + r * cosf(a), y = cy + r * sinf(a);
+        if (i) {
+            float dx = x - prev_x, dy = y - prev_y, len = sqrtf(dx * dx + dy * dy);
+            if (len > 0.0f) {
+                float nx = -dy / len * thickness * 0.5f, ny = dx / len * thickness * 0.5f;
+                ovl_line(prev_x + nx, prev_y + ny, x + nx, y + ny, col);
+                ovl_line(prev_x - nx, prev_y - ny, x - nx, y - ny, col);
+            }
+        }
+        prev_x = x; prev_y = y;
+    }
+}
+
+static void ovl_tri(float ax, float ay, float bx, float by, float cx, float cy, SDL_Color col)
+{
+    OvlV *p = ovl_room(&s_ov_sol, &s_n_sol, &s_c_sol, 3);
+    if (!p) return;
+    ovl_set(&p[0], ax, ay, 0, 0, col);
+    ovl_set(&p[1], bx, by, 0, 0, col);
+    ovl_set(&p[2], cx, cy, 0, 0, col);
+}
+
+static void ovl_label(const char *text, float cx, float cy, float r, SDL_Color col)
+{
+    float scale = label_scale(text, r), w, x0, y0;
+    size_t i;
+    int row, col_i;
+    if (scale <= 0.0f)
+        return;
+    w = (6.0f * (float)strlen(text) - 1.0f) * scale;
+    x0 = cx - w * 0.5f;
+    y0 = cy - 3.5f * scale;
+    for (i = 0; text[i]; i++) {
+        const unsigned char *g = glyph(text[i]);
+        if (!g)
+            continue;
+        for (row = 0; row < 7; row++)
+            for (col_i = 0; col_i < 5; col_i++)
+                if (g[row] & (0x10u >> col_i)) {
+                    float px = x0 + ((float)i * 6.0f + (float)col_i) * scale;
+                    float py = y0 + (float)row * scale, sz = scale + 0.4f;
+                    OvlV *q = ovl_room(&s_ov_sol, &s_n_sol, &s_c_sol, 6);
+                    if (!q)
+                        return;
+                    ovl_set(&q[0], px, py, 0, 0, col); ovl_set(&q[1], px + sz, py, 0, 0, col);
+                    ovl_set(&q[2], px + sz, py + sz, 0, 0, col);
+                    ovl_set(&q[3], px, py, 0, 0, col); ovl_set(&q[4], px + sz, py + sz, 0, 0, col);
+                    ovl_set(&q[5], px, py + sz, 0, 0, col);
+                }
+    }
+}
+
+static void ovl_control(const control *c, int held)
+{
+    SDL_Color fill = held ? (SDL_Color){ HELD_R, HELD_G, HELD_B, HELD_A }
+                          : (SDL_Color){ FILL_R, FILL_G, FILL_B, FILL_A };
+    SDL_Color ring = { RING_R, RING_G, RING_B, RING_A };
+
+    if (c->r <= 0.0f)
+        return;
+    if (c->kind == KIND_STICK) {
+        float cx = held ? s_stick_ox[c->index] : c->x;
+        float cy = held ? s_stick_oy[c->index] : c->y;
+        float kx, ky;
+        if (!held)
+            return;
+        ovl_disc(cx, cy, c->r, fill);
+        ovl_ring(cx, cy, c->r, ring);
+        kx = cx + s_stick_x[c->index] * c->r * 0.55f;
+        ky = cy + s_stick_y[c->index] * c->r * 0.55f;
+        ovl_disc(kx, ky, c->r * 0.34f, (SDL_Color){ KNOB_R, KNOB_G, KNOB_B, KNOB_A });
+        return;
+    }
+    ovl_disc(c->x, c->y, c->r, fill);
+    ovl_ring(c->x, c->y, c->r, ring);
+    if (c->kind == KIND_ARROW) {
+        float t = c->r * 0.42f, ax, ay, bx, by, cx2, cy2;
+        switch (c->index) {
+            case 0: ax = c->x; ay = c->y - t; bx = c->x - t; by = c->y + t * 0.6f;
+                    cx2 = c->x + t; cy2 = c->y + t * 0.6f; break;
+            case 1: ax = c->x; ay = c->y + t; bx = c->x + t; by = c->y - t * 0.6f;
+                    cx2 = c->x - t; cy2 = c->y - t * 0.6f; break;
+            case 2: ax = c->x - t; ay = c->y; bx = c->x + t * 0.6f; by = c->y + t;
+                    cx2 = c->x + t * 0.6f; cy2 = c->y - t; break;
+            default: ax = c->x + t; ay = c->y; bx = c->x - t * 0.6f; by = c->y - t;
+                     cx2 = c->x - t * 0.6f; cy2 = c->y + t; break;
+        }
+        ovl_tri(ax, ay, bx, by, cx2, cy2, kLabel);
+        return;
+    }
+    if (c->label && c->label[0])
+        ovl_label(c->label, c->x, c->y, c->r, c->label_color);
+}
+
+void touch_pad_set_window_size(int w, int h)
+{
+    s_win_w = w; s_win_h = h;
+}
+
+const uint32_t *touch_pad_disc_pixels(int *w, int *h)
+{
+    static uint32_t px[128 * 128];
+    static int made;
+    if (!made) {
+        const int size = 128;
+        int x, y;
+        for (y = 0; y < size; y++)
+            for (x = 0; x < size; x++) {
+                float dx = (x + 0.5f) - size * 0.5f, dy = (y + 0.5f) - size * 0.5f;
+                float d = sqrtf(dx * dx + dy * dy), edge = size * 0.5f - 0.5f;
+                float a = (d <= edge) ? 1.0f : (edge + 1.0f - d);
+                if (a < 0.0f) a = 0.0f;
+                if (a > 1.0f) a = 1.0f;
+                px[y * size + x] = ((uint32_t)(a * 255.0f) << 24) | 0x00FFFFFFu;
+            }
+        made = 1;
+    }
+    if (w) *w = 128;
+    if (h) *h = 128;
+    return px;
+}
+
+int touch_pad_collect(int win_w, int win_h, const void **tex, int *ntex,
+                      const void **sol, int *nsol)
+{
+    control ctrl[CONTROL_COUNT];
+    int i;
+    s_n_tex = s_n_sol = 0;
+    *tex = NULL; *ntex = 0; *sol = NULL; *nsol = 0;
+    if (!s_enabled)
+        return 0;
+    track_controllers();
+    if (s_pad_present)
+        return 0;
+    if (win_w <= 0 || win_h <= 0)
+        return 0;
+    s_win_w = win_w; s_win_h = win_h;
+    build_layout(ctrl, (float)win_w, (float)win_h);
+    for (i = 0; i < (int)s_nctrl; i++)
+        ovl_control(&ctrl[i], s_held[i]);
+    *tex = s_ov_tex; *ntex = s_n_tex; *sol = s_ov_sol; *nsol = s_n_sol;
+    return (s_n_tex + s_n_sol) > 0;
 }
 
 void touch_pad_render(SDL_Renderer *ren)

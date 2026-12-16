@@ -12,6 +12,9 @@
 #include "ui_overlay.h"       /* the port's own screens, over the frame */
 #if defined(__ANDROID__)
 #include "touch_pad.h"        /* the on-screen controls */
+#include "vk_present.h"       /* the renderer's swapchain present hooks */
+#include <SDL2/SDL_syswm.h>
+#include <android/native_window.h>
 #endif
 #include "video_player.h"
 #include <pthread.h>
@@ -448,7 +451,11 @@ static void overlay_line(uint32_t *px, uint32_t w, uint32_t h, const char *text,
     for (y = y0; y < y0 + bh && y < (int)h; y++)
         for (x = x0; x < x0 + bw; x++) {
             uint32_t p = px[(size_t)y * w + x];
-            px[(size_t)y * w + x] = (p & 0xFF000000u) | ((p >> 2) & 0x3F3F3F);
+            uint32_t q = (p & 0xFF000000u) | ((p >> 2) & 0x3F3F3F);
+            /* an empty (transparent) canvas pixel has no colour to darken:
+             * the box is a quarter-black overlay there */
+            if (!q) q = 0x40000000u;
+            px[(size_t)y * w + x] = q;
         }
     for (i = 0; i < len; i++) {
         const unsigned char *g = glyph(text[i]);
@@ -489,6 +496,171 @@ static int overlay_draw(uint32_t *px, uint32_t w, uint32_t h)
     return drew;
 }
 
+#if defined(__ANDROID__)
+/* ---- Vulkan present handshake and step (see vk_present.h) -------------- */
+static pthread_mutex_t s_pm_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_pm_cond = PTHREAD_COND_INITIALIZER;
+static int  s_pm_ready;            /* the window's native handle is published */
+static int  s_pm_mode = -1;        /* -1 undecided, 0 SDL renderer, 1 Vulkan present */
+static void *s_pm_win;             /* the SDL window's ANativeWindow* (NULL: no surface) */
+static int  s_pm_w, s_pm_h;        /* its pixel size */
+
+void xbox_FramebufferPresentMode(int vk)
+{
+    pthread_mutex_lock(&s_pm_lock);
+    s_pm_mode = vk ? 1 : 0;
+    pthread_cond_broadcast(&s_pm_cond);
+    pthread_mutex_unlock(&s_pm_lock);
+}
+
+/* The renderer (game thread) waits for the window here at boot. */
+void *xbox_FramebufferWindowWait(int *w, int *h, int timeout_ms)
+{
+    struct timespec ts;
+    void *win = NULL;
+
+    pthread_mutex_lock(&s_pm_lock);
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    while (!s_pm_ready)
+        if (pthread_cond_timedwait(&s_pm_cond, &s_pm_lock, &ts) != 0)
+            break;
+    if (s_pm_ready) {
+        win = s_pm_win;
+        if (w) *w = s_pm_w;
+        if (h) *h = s_pm_h;
+    }
+    pthread_mutex_unlock(&s_pm_lock);
+    return win;
+}
+
+/* The window's current ANativeWindow* and pixel size (any thread; NULL while
+ * the surface is destroyed). */
+void *xbox_FramebufferNativeWindow(int *w, int *h)
+{
+    void *win = __atomic_load_n(&s_pm_win, __ATOMIC_ACQUIRE);
+    if (w) *w = __atomic_load_n(&s_pm_w, __ATOMIC_RELAXED);
+    if (h) *h = __atomic_load_n(&s_pm_h, __ATOMIC_RELAXED);
+    return win;
+}
+
+/* The window's native handle and pixel size now; tells the renderer when they
+ * changed (resume, rotation, background). */
+static void vk_sync_window(SDL_Window *win, int *w, int *h)
+{
+    SDL_SysWMinfo wm;
+    void *anw = NULL;
+    int pw = 0, ph = 0;
+
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(win, &wm)) {
+        anw = wm.info.android.window;
+        if (anw) {
+            pw = ANativeWindow_getWidth((ANativeWindow *)anw);
+            ph = ANativeWindow_getHeight((ANativeWindow *)anw);
+        }
+    }
+    if (pw <= 0 || ph <= 0)
+        SDL_GetWindowSize(win, &pw, &ph);
+    if (anw != __atomic_load_n(&s_pm_win, __ATOMIC_RELAXED)
+        || pw != __atomic_load_n(&s_pm_w, __ATOMIC_RELAXED)
+        || ph != __atomic_load_n(&s_pm_h, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&s_pm_win, anw, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_pm_w, pw, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_pm_h, ph, __ATOMIC_RELAXED);
+        if (anw)
+            touch_pad_set_window_size(pw, ph);
+        if (xbox_vk_present && xbox_vk_present->window)
+            xbox_vk_present->window(anw, pw, ph);
+    }
+    if (w) *w = pw;
+    if (h) *h = ph;
+}
+
+/* One pass of the Vulkan-present loop: the touch pad geometry and the CPU
+ * overlays (FPS text, on-screen message, port screens) are handed to the
+ * renderer whenever they changed. */
+static void vk_step_overlays(SDL_Window *win, int ui_event)
+{
+    static int disc_sent, pad_up, ui_up, first = 1;
+    static double ui_t0;
+    static char last_text[64];
+    static uint32_t *cv;
+    static int cv_w, cv_h;
+    static unsigned long tp_rev;
+    const XbVkOvlVert *tv = NULL, *sv = NULL;
+    int nt = 0, ns = 0, pw = 0, ph = 0, fw = 0, fh = 0, want_ui, post = 0;
+    double now = now_ms();
+
+    vk_sync_window(win, &pw, &ph);
+    if (!xbox_vk_present)
+        return;
+    if (!disc_sent && xbox_vk_present->overlay_tex) {
+        int dw = 0, dh = 0;
+        const uint32_t *dp = touch_pad_disc_pixels(&dw, &dh);
+        if (dp)
+            xbox_vk_present->overlay_tex(dp, dw, dh);
+        disc_sent = 1;
+    }
+    /* touch pad: post when its geometry changed */
+    if (touch_pad_collect(pw, ph, (const void **)&tv, &nt, (const void **)&sv, &ns)) {
+        unsigned long hsh = 1469598103934665603ull;
+        int i;
+        const float *f = (const float *)tv;
+        for (i = 0; i < nt * 8; i++) { hsh ^= (unsigned)(f[i] * 1000.0f); hsh *= 1099511628211ull; }
+        f = (const float *)sv;
+        for (i = 0; i < ns * 8; i++) { hsh ^= (unsigned)(f[i] * 1000.0f); hsh *= 1099511628211ull; }
+        if (!pad_up || hsh != tp_rev) { pad_up = 1; tp_rev = hsh; post = 1; }
+    } else if (pad_up) {
+        pad_up = 0;
+        post = 1;
+    }
+    /* CPU overlays: FPS text, on-screen message, port screens */
+    want_ui = xbox_UiBlocksInput() || fps_overlay_on() || now < s_osd_until;
+    if (want_ui) {
+        if (!ui_up || ui_event || strncmp(last_text, s_overlay_text, sizeof last_text - 1)
+            || now - ui_t0 >= 500.0) {
+            if (xbox_vk_present->frame_size)
+                xbox_vk_present->frame_size(&fw, &fh);
+            if (fw > 0 && fh > 0) {
+                if (cv_w != fw || cv_h != fh) {
+                    free(cv);
+                    cv = (uint32_t *)calloc((size_t)fw * (size_t)fh, 4);
+                    cv_w = fw; cv_h = fh;
+                }
+                if (cv) {
+                    size_t i, n = (size_t)fw * (size_t)fh;
+                    memset(cv, 0, n * 4);
+                    overlay_draw(cv, (uint32_t)fw, (uint32_t)fh);
+                    xbox_UiDraw(cv, (uint32_t)fw, (uint32_t)fh);
+                    /* the drawing writes 0x00RRGGBB on the empty canvas: what
+                     * was drawn is opaque unless it set an alpha itself */
+                    for (i = 0; i < n; i++)
+                        if (cv[i] && (cv[i] & 0xFF000000u) == 0)
+                            cv[i] |= 0xFF000000u;
+                    ui_up = 1;
+                    post = 1;
+                }
+            }
+            strncpy(last_text, s_overlay_text, sizeof last_text - 1);
+            last_text[sizeof last_text - 1] = 0;
+            ui_t0 = now;
+        }
+    } else if (ui_up) {
+        ui_up = 0;
+        post = 1;
+    }
+    if (post || first) {
+        first = 0;
+        xbox_vk_present->overlays(pad_up ? tv : NULL, pad_up ? nt : 0,
+                                  pad_up ? sv : NULL, pad_up ? ns : 0,
+                                  ui_up ? cv : NULL, ui_up ? cv_w : 0, ui_up ? cv_h : 0);
+    }
+}
+#endif
+
 static void *fb_thread(void *unused)
 {
     SDL_Window *win;
@@ -497,6 +669,7 @@ static void *fb_thread(void *unused)
     uint32_t hi_w = 0, hi_h = 0;
     double t0 = 0;
     int f0 = 0, shown_new = 0;
+    int vk_mode = 0;
 
     (void)unused;
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
@@ -541,16 +714,61 @@ static void *fb_thread(void *unused)
                                ww, wh,
                                SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     }
-    ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC) : NULL;
-    tex = ren ? SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
-                                  SDL_TEXTUREACCESS_STREAMING,
-                                  (int)s_fb_width, (int)s_fb_height) : NULL;
-    if (!tex) {
-        fprintf(stderr, "  [FBWIN] window setup failed: %s\n", SDL_GetError());
-        s_fb_running = 0;
-        return NULL;
+#if defined(__ANDROID__)
+    if (win) {
+        /* Publish the window and let the renderer decide: Vulkan present (no
+         * SDL_Renderer is made; the swapchain draws on this window) or the
+         * SDL renderer path. The decision is made at boot by the game thread
+         * (vkr_backend_install); wait for it so a build without Vulkan still
+         * comes up. */
+        SDL_SysWMinfo wm;
+        int pw = 0, ph = 0;
+        SDL_VERSION(&wm.version);
+        pthread_mutex_lock(&s_pm_lock);
+        if (SDL_GetWindowWMInfo(win, &wm)) {
+            s_pm_win = wm.info.android.window;
+            if (s_pm_win) {
+                pw = ANativeWindow_getWidth((ANativeWindow *)s_pm_win);
+                ph = ANativeWindow_getHeight((ANativeWindow *)s_pm_win);
+            }
+        }
+        if (pw <= 0 || ph <= 0)
+            SDL_GetWindowSize(win, &pw, &ph);
+        s_pm_w = pw; s_pm_h = ph;
+        s_pm_ready = 1;
+        pthread_cond_broadcast(&s_pm_cond);
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 20;
+            while (s_pm_mode < 0)
+                if (pthread_cond_timedwait(&s_pm_cond, &s_pm_lock, &ts) != 0)
+                    break;
+            if (s_pm_mode < 0)
+                s_pm_mode = 0;
+        }
+        vk_mode = (s_pm_mode == 1 && xbox_vk_present != NULL);
+        pthread_mutex_unlock(&s_pm_lock);
+        fprintf(stderr, "  [FBWIN] present: %s\n", vk_mode ? "vulkan swapchain" : "SDL renderer");
     }
-    SDL_RenderSetLogicalSize(ren, (int)s_fb_width, (int)s_fb_height);
+#else
+    vk_mode = 0;
+#endif
+    if (!vk_mode) {
+        ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC) : NULL;
+        tex = ren ? SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+                                      SDL_TEXTUREACCESS_STREAMING,
+                                      (int)s_fb_width, (int)s_fb_height) : NULL;
+        if (!tex) {
+            fprintf(stderr, "  [FBWIN] window setup failed: %s\n", SDL_GetError());
+            s_fb_running = 0;
+            return NULL;
+        }
+        SDL_RenderSetLogicalSize(ren, (int)s_fb_width, (int)s_fb_height);
+    } else {
+        ren = NULL;
+        tex = NULL;
+    }
 #if defined(__ANDROID__)
     touch_pad_init();
 #endif
@@ -558,7 +776,13 @@ static void *fb_thread(void *unused)
     {
         int ww, wh, pw, ph;
         SDL_GetWindowSize(win, &ww, &wh);
-        SDL_GetRendererOutputSize(ren, &pw, &ph);
+#if defined(__ANDROID__)
+        if (vk_mode) {
+            pw = __atomic_load_n(&s_pm_w, __ATOMIC_RELAXED);
+            ph = __atomic_load_n(&s_pm_h, __ATOMIC_RELAXED);
+        } else
+#endif
+            SDL_GetRendererOutputSize(ren, &pw, &ph);
         fprintf(stderr, "  [FBWIN] framebuffer window open (%dx%d points, %dx%d pixels)\n",
                 ww, wh, pw, ph);
     }
@@ -571,6 +795,7 @@ static void *fb_thread(void *unused)
     while (s_fb_running) {
         SDL_Event e;
         int idx;
+        int ui_ev = 0;
 
         if (s_fs_request >= 0) {
             int want = s_fs_request;
@@ -581,6 +806,10 @@ static void *fb_thread(void *unused)
         while (SDL_PollEvent(&e)) {
             int ui_ate_touch = 0;
 
+            if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP
+                || e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION
+                || e.type == SDL_FINGERUP)
+                ui_ev = 1;
             if (e.type == SDL_QUIT) {
                 /* Window close, Cmd+Q, and SDL turns SIGINT/SIGTERM into this
                  * too. Closing only the window left the game running and the
@@ -658,6 +887,19 @@ static void *fb_thread(void *unused)
             __atomic_store_n(&s_client_w, cw, __ATOMIC_RELAXED);
             __atomic_store_n(&s_client_h, ch, __ATOMIC_RELAXED);
         }
+#if defined(__ANDROID__)
+        if (vk_mode) {
+            static int lastf;
+            int cur;
+            vk_step_overlays(win, ui_ev);
+            cur = (int)xbox_vk_present->frames();
+            shown_new += cur - lastf;
+            lastf = cur;
+            __atomic_store_n(&s_flips, cur, __ATOMIC_RELAXED);
+            SDL_Delay(2);
+            goto shown;
+        }
+#endif
         pthread_mutex_lock(&s_hi_lock);
         if (s_hb[0] && s_hi_at && now_ms() - s_hi_at < 250.0) {
             int fresh = 0;
@@ -770,8 +1012,8 @@ shown:
         }
     }
     if (hi_tex) SDL_DestroyTexture(hi_tex);
-    SDL_DestroyTexture(tex);
-    SDL_DestroyRenderer(ren);
+    if (tex) SDL_DestroyTexture(tex);
+    if (ren) SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     return NULL;
 }

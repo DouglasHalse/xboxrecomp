@@ -36,11 +36,26 @@ void touch_pad_set_mode(int mode);
 int  touch_pad_mode(void);
 
 /* Feed window input events, every one the presenter polls: the AUTO rule needs
- * to see the controller's events as much as the fingers'. */
+ * to see the controller's events as much as the fingers'. `ren` may be NULL
+ * when the window size was given to touch_pad_set_window_size (Vulkan present). */
 void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren);
 
 /* Draw the pad over the current frame, before the present. */
 void touch_pad_render(SDL_Renderer *ren);
+
+/* The window's pixel size, for the Vulkan present path (no SDL_Renderer). */
+void touch_pad_set_window_size(int w, int h);
+
+/* The disc texture the circles sample: RGBA8 byte order, straight alpha
+ * (128x128). */
+const uint32_t *touch_pad_disc_pixels(int *w, int *h);
+
+/* The pad as triangle lists for the Vulkan overlay (window pixels): textured
+ * triangles (uv over the disc) and solid ones. Pointers stay valid until the
+ * next call; 0 when the pad is not showing. */
+typedef struct XbVkOvlVert XbVkOvlVertFwd;
+int touch_pad_collect(int win_w, int win_h, const void **tex, int *ntex,
+                      const void **sol, int *nsol);
 
 /* 1 when the pad is showing. */
 int touch_pad_enabled(void);
