@@ -338,10 +338,15 @@ extern RECOMP_TLS uint32_t g_mxcsr;
  * it would turn a large intermediate into inf (and inf*0 into NaN) or flush a
  * tiny one to 0, where the x87 carries on. Those go the long way. */
 static inline double recomp_fp_round24(double x) {
-    double ax = fabs(x);
+    uint64_t b;
     int e;
-    if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) || ax == 0.0
-        || x != x || ax == INFINITY)
+    memcpy(&b, &x, sizeof b);
+    e = (int)((b >> 52) & 0x7FF);
+    if (e >= 897 && e <= 1149)             /* float-normal binades below 2^127 */
+        return (double)(float)x;
+    if ((b << 1) == 0 || e == 0x7FF)       /* zero, infinity, NaN */
+        return (double)(float)x;
+    if (e == 1150 && fabs(x) <= 3.4028234663852886e38)   /* [2^127, FLT_MAX] */
         return (double)(float)x;
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
