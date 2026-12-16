@@ -4002,6 +4002,95 @@ static void fetch_inputs(uint32_t index, const Nv2aVshProgram *p, float *out)
     }
 }
 
+/* The same for a whole index list, one attribute at a time: the format and
+ * the bounds arithmetic are done once for the batch instead of once per
+ * vertex (fetch_attr was 13% of the executor thread on the S24, fetch_inputs
+ * another 6%). Anything the batched loops do not handle -- INLINE_ARRAY
+ * data, an immediate attribute outside the 16, an unknown format -- takes
+ * the per-vertex path for the whole batch. The values written are exactly
+ * fetch_attr's. */
+static void fetch_inputs_all(const Nv2aVshProgram *p, float *buf, uint32_t n)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t a, i, ostep = (uint32_t)p->nin * 4;
+
+    for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+        const VertexAttr *at = &s_gpu.attr[a];
+        if (p->in_slot[a] == 0xFF)
+            continue;
+        if (!at->size && a < NV_VERTEX_ATTRS)
+            continue;                       /* immediate attribute */
+        if (s_gpu.inline_active || !at->size || !at->stride || !at->offset
+            || (at->type != 0 && at->type != 1 && at->type != 2
+                && at->type != 4 && at->type != 5 && at->type != 6)) {
+            for (i = 0; i < n; i++)
+                fetch_inputs(s_gpu.idx[i], p, buf + (size_t)i * ostep);
+            return;
+        }
+    }
+
+    for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+        const VertexAttr *at = &s_gpu.attr[a];
+        float *col;
+        uint32_t slot = p->in_slot[a];
+        uint32_t size, stride, elem, k;
+
+        if (slot == 0xFF)
+            continue;
+        col = buf + 4 * slot;
+        if (!at->size) {
+            for (i = 0; i < n; i++)
+                memcpy(col + (size_t)i * ostep, s_gpu.imm_attr[a], 16);
+            continue;
+        }
+        size = at->size < 4 ? at->size : 4;
+        stride = at->stride;
+        elem = attr_elem_bytes(at);
+#define FIA_LOOP(BODY)                                                    \
+        for (i = 0; i < n; i++) {                                         \
+            uint32_t idx = s_gpu.idx[i];                                  \
+            uint64_t off = (uint64_t)at->offset + (uint64_t)idx * stride; \
+            const uint8_t *q;                                             \
+            float *o = col + (size_t)i * ostep;                           \
+            o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;                       \
+            if (!guest_span_ok(off, elem))                                \
+                continue;                                                 \
+            q = mem + off;                                                \
+            BODY                                                          \
+        }
+        switch (at->type) {
+        case 0:                                 /* D3DCOLOR */
+            FIA_LOOP(o[0] = (float)q[2] / 255.0f; o[1] = (float)q[1] / 255.0f;
+                     o[2] = (float)q[0] / 255.0f; o[3] = (float)q[3] / 255.0f;)
+            break;
+        case 2:                                 /* float */
+            FIA_LOOP({ for (k = 0; k < size; k++) o[k] = ((const float *)q)[k]; })
+            break;
+        case 4:                                 /* unsigned byte, normalised */
+            FIA_LOOP({ for (k = 0; k < size; k++) o[k] = (float)q[k] / 255.0f; })
+            break;
+        case 1:                                 /* signed short, normalised */
+            FIA_LOOP({ for (k = 0; k < size; k++) o[k] = (float)((const int16_t *)q)[k] / 32767.0f; })
+            break;
+        case 5:                                 /* signed short, as is */
+            FIA_LOOP({ for (k = 0; k < size; k++) o[k] = (float)((const int16_t *)q)[k]; })
+            break;
+        case 6: {                               /* packed 11:11:10 normal */
+            FIA_LOOP({
+                uint32_t v = *(const uint32_t *)q;
+                o[0] = (float)((int32_t)(v << 21) >> 21) / 1023.0f;
+                o[1] = (float)((int32_t)(v << 10) >> 21) / 1023.0f;
+                o[2] = (float)((int32_t)v >> 22) / 511.0f;
+            })
+            break;
+        }
+        default:
+            break;
+        }
+#undef FIA_LOOP
+    }
+}
+
 /* Offer the batch to the backend with the program untransformed (draw_vsh:
  * the GPU runs it). Returns 1 if the backend drew it. RECOMP_GPU_VSH=0
  * keeps every program on the CPU. */
@@ -4012,7 +4101,6 @@ static int try_backend_vsh(uint32_t n)
     static size_t cap;
     Nv2aVshProgram p;
     Nv2aTarget t;
-    uint32_t i;
     size_t need;
 
     if (!s_xbackend || !s_xbackend->draw_vsh)
@@ -4030,8 +4118,7 @@ static int try_backend_vsh(uint32_t n)
         buf = (float *)malloc(cap * sizeof *buf);
         if (!buf) { cap = 0; return 0; }
     }
-    for (i = 0; i < n; i++)
-        fetch_inputs(s_gpu.idx[i], &p, buf + (size_t)i * p.nin * 4);
+    fetch_inputs_all(&p, buf, n);
     backend_target(&t);
     return s_xbackend->draw_vsh(&t, s_gpu.prim, buf, n, &p);
 }
