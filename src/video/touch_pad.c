@@ -112,6 +112,9 @@ static int     s_win_w, s_win_h;
 static uint8_t s_digital;
 static uint8_t s_analog[8];       /* A B X Y Black White L R */
 static int     s_held[CONTROL_COUNT];
+/* touch_pad_collect's last geometry: the state signature it was built from. */
+static unsigned long s_geom_sig;
+static int     s_geom_valid;
 static size_t  s_nctrl;
 
 static float   s_stick_x[2], s_stick_y[2];
@@ -1351,8 +1354,9 @@ int touch_pad_collect(int win_w, int win_h, const void **tex, int *ntex,
                       const void **sol, int *nsol)
 {
     control ctrl[CONTROL_COUNT];
-    int i;
-    s_n_tex = s_n_sol = 0;
+    unsigned long sig;
+    int i, rebuilt = 0;
+
     *tex = NULL; *ntex = 0; *sol = NULL; *nsol = 0;
     if (!s_enabled)
         return 0;
@@ -1361,12 +1365,33 @@ int touch_pad_collect(int win_w, int win_h, const void **tex, int *ntex,
         return 0;
     if (win_w <= 0 || win_h <= 0)
         return 0;
+    /* The geometry depends on the window and the pad state only. The window
+     * thread polls this every ~2 ms; rebuilding ~9300 vertices (and the disc
+     * trig) each time cost 5% of the process on the S24 while nothing moved. */
+    sig = (unsigned long)(win_w * 65537u + win_h);
+    for (i = 0; i < CONTROL_COUNT; i++)
+        sig = sig * 1099511628211ull + (unsigned long)s_held[i];
+    for (i = 0; i < 2; i++) {
+        union { float f; uint32_t u; } x;
+        x.f = s_stick_x[i];  sig = sig * 1099511628211ull + x.u;
+        x.f = s_stick_y[i];  sig = sig * 1099511628211ull + x.u;
+        x.f = s_stick_ox[i]; sig = sig * 1099511628211ull + x.u;
+        x.f = s_stick_oy[i]; sig = sig * 1099511628211ull + x.u;
+    }
+    if (!s_geom_valid || sig != s_geom_sig) {
+        s_geom_valid = 0;
+        s_n_tex = s_n_sol = 0;
+        build_layout(ctrl, (float)win_w, (float)win_h);
+        for (i = 0; i < (int)s_nctrl; i++)
+            ovl_control(&ctrl[i], s_held[i]);
+        s_geom_sig = sig;
+        s_geom_valid = 1;
+        rebuilt = 1;
+    }
     s_win_w = win_w; s_win_h = win_h;
-    build_layout(ctrl, (float)win_w, (float)win_h);
-    for (i = 0; i < (int)s_nctrl; i++)
-        ovl_control(&ctrl[i], s_held[i]);
     *tex = s_ov_tex; *ntex = s_n_tex; *sol = s_ov_sol; *nsol = s_n_sol;
-    return (s_n_tex + s_n_sol) > 0;
+    /* bit 0: the pad is showing; bit 1: the geometry was rebuilt for this call */
+    return ((s_n_tex + s_n_sol) > 0 ? 1 : 0) | (rebuilt ? 2 : 0);
 }
 
 void touch_pad_render(SDL_Renderer *ren)

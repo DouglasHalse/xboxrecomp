@@ -52,7 +52,9 @@ const uint32_t *touch_pad_disc_pixels(int *w, int *h);
 
 /* The pad as triangle lists for the Vulkan overlay (window pixels): textured
  * triangles (uv over the disc) and solid ones. Pointers stay valid until the
- * next call; 0 when the pad is not showing. */
+ * next call that rebuilds them. Returns 0 when the pad is not showing; bit 0
+ * set when it is; bit 1 set when the geometry was rebuilt for this call (the
+ * window or the pad state changed). */
 typedef struct XbVkOvlVert XbVkOvlVertFwd;
 int touch_pad_collect(int win_w, int win_h, const void **tex, int *ntex,
                       const void **sol, int *nsol);

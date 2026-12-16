@@ -589,7 +589,6 @@ static void vk_step_overlays(SDL_Window *win, int ui_event)
     static char last_text[64];
     static uint32_t *cv;
     static int cv_w, cv_h;
-    static unsigned long tp_rev;
     const XbVkOvlVert *tv = NULL, *sv = NULL;
     int nt = 0, ns = 0, pw = 0, ph = 0, fw = 0, fh = 0, want_ui, post = 0;
     double now = now_ms();
@@ -604,18 +603,17 @@ static void vk_step_overlays(SDL_Window *win, int ui_event)
             xbox_vk_present->overlay_tex(dp, dw, dh);
         disc_sent = 1;
     }
-    /* touch pad: post when its geometry changed */
-    if (touch_pad_collect(pw, ph, (const void **)&tv, &nt, (const void **)&sv, &ns)) {
-        unsigned long hsh = 1469598103934665603ull;
-        int i;
-        const float *f = (const float *)tv;
-        for (i = 0; i < nt * 8; i++) { hsh ^= (unsigned)(f[i] * 1000.0f); hsh *= 1099511628211ull; }
-        f = (const float *)sv;
-        for (i = 0; i < ns * 8; i++) { hsh ^= (unsigned)(f[i] * 1000.0f); hsh *= 1099511628211ull; }
-        if (!pad_up || hsh != tp_rev) { pad_up = 1; tp_rev = hsh; post = 1; }
-    } else if (pad_up) {
-        pad_up = 0;
-        post = 1;
+    /* touch pad: post when its geometry changed (bit 1 of the collect's
+     * return: it only rebuilds when the window or the pad state changed) */
+    {
+        int tc = touch_pad_collect(pw, ph, (const void **)&tv, &nt,
+                                   (const void **)&sv, &ns);
+        if (tc) {
+            if (!pad_up || (tc & 2)) { pad_up = 1; post = 1; }
+        } else if (pad_up) {
+            pad_up = 0;
+            post = 1;
+        }
     }
     /* CPU overlays: FPS text, on-screen message, port screens */
     want_ui = xbox_UiBlocksInput() || fps_overlay_on() || now < s_osd_until;
