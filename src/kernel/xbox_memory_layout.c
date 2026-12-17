@@ -21,6 +21,9 @@
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
 #include "platform/host_time.h"
+#include "../platform/mmio_decode.h"
+#include "../platform/mmio_decode_a64.h"
+#include "../platform/mmio_decode_x86_64.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +32,13 @@
 #include <unistd.h>   /* _exit */
 #include <sys/mman.h>   /* layout_take_over, before its first use */
 #include <sys/prctl.h>   /* thread names for /proc/self/task/<tid>/comm */
+#if defined(__linux__)
+#include <sys/syscall.h>   /* memfd_create: the writable alias of the intr pages */
+#endif
+#endif
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
 #endif
 
 /* TEMP DIAG: a trace file, so a hang inside init can be placed. */
@@ -530,9 +540,12 @@ static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
      * ever raises a GPU interrupt, so "none pending" is the truth. */
     { 0x001100, 0xFFFFFFFFu },  /* PBUS_INTR_0   */
     { 0x002100, 0xFFFFFFFFu },  /* PFIFO_INTR_0  */
-    { 0x400100, 0xFFFFFFFFu },  /* PGRAPH_INTR   */
-    /* PMC_INTR_0 and PCRTC_INTR_0 are not held at zero any more: the vblank
-     * tick raises them and nv2a_intr_thread emulates their acknowledge. */
+    { 0x400100, 0xFFFFFFFFu },  /* PGRAPH_INTR: RECOMP_SWM_EXACT=0 only, see
+                                 * nv2a_ack_busy_bits(); with the W1C model
+                                 * the guest's own ack write clears it. */
+    /* PMC_INTR_0 and PCRTC_INTR_0 are not held at zero: the vblank tick raises
+     * them; with RECOMP_SWM_EXACT=0 nv2a_intr_thread emulates their ack, with
+     * it the W1C model takes the guest's own writes. */
 };
 
 /*
@@ -551,6 +564,583 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
     { 0x002400, 0x00000010u },  /* PFIFO_RUNOUT_STATUS  LOW_MARK (empty) */
     { 0x003214, 0x00000010u },  /* PFIFO_CACHE1_STATUS  LOW_MARK (empty) */
 };
+
+/*
+ * NV2A interrupt status registers: write-1-to-clear, and the PMC aggregation.
+ *
+ * PGRAPH_INTR (0x400100), PMC_INTR_0 (0x000100) and PCRTC_INTR_0 (0x600100)
+ * are write-1-to-clear on hardware, and PMC_INTR_0 carries the block sources:
+ * bit 12 is set while PGRAPH_INTR has any bit raised and clears when it has
+ * none, and bit 24 is the PCRTC vblank, cleared by an ack write to
+ * PCRTC_INTR_0 bit 0. The XDK D3D driver relies on exactly that: its PGRAPH
+ * handler acknowledges by writing the value it read back (guest 0x0023BA81),
+ * its vblank DPC writes 1 to PCRTC_INTR_0 and spins until PMC_INTR_0 bit 24
+ * drops (0x0023B540), and its interrupt DPC re-reads PMC_INTR_0 until the
+ * handlers stop reporting pending bits.
+ *
+ * RAM cannot be write-1-to-clear -- writing 0x100000 back to 0x400100 sets it
+ * again -- so with RECOMP_SWM_EXACT (the default) the three 4 KB pages holding
+ * these registers are mapped read-only and a write fault is decoded and
+ * applied here: status registers take old & ~written and the aggregation
+ * follows, while every other register on the pages is an ordinary register the
+ * guest may write (PMC_INTR_EN_0, TRAPPED_ADDR/DATA, NSOURCE, PGRAPH_FIFO,
+ * the gamma port, ...). Reads never fault (the pages stay readable), so poll
+ * loops pay nothing; the guest's own ack write is the only clear path. Toolkit
+ * writes go through the same model under the same lock. RECOMP_SWM_EXACT=0
+ * leaves the pages as plain RAM and the old workarounds in charge.
+ */
+static const uint32_t nv2a_intr_pages[3] = { 0x000000u, 0x400000u, 0x600000u };
+#define NV2A_INTR_NPAGES 3
+
+static int g_nv2a_intr_trapped;      /* the pages are read-only and faults serviced */
+
+/* POSIX: writable views of the three pages (nv2a_intr_alias_setup), so a
+ * store to a protected register is a plain store through the alias and the
+ * guest view never changes protection. Each mprotect() on a page another
+ * thread maps is a syscall with TLB shootdowns; the phone lost ~6% of its
+ * frame rate to the open/close pair around every store. NULL on Windows and
+ * when no alias could be made: the protection is toggled per store instead. */
+static void *g_nv2a_intr_alias[NV2A_INTR_NPAGES];
+
+#if defined(_WIN32)
+static volatile LONG g_nv2a_intr_lock;
+static void nv2a_intr_lock(void)
+{
+    while (InterlockedCompareExchange(&g_nv2a_intr_lock, 1, 0))
+        YieldProcessor();
+}
+static void nv2a_intr_unlock(void)
+{
+    InterlockedExchange(&g_nv2a_intr_lock, 0);
+}
+#else
+static volatile int g_nv2a_intr_lock;
+static void nv2a_intr_lock(void)
+{
+    while (__atomic_exchange_n(&g_nv2a_intr_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+}
+static void nv2a_intr_unlock(void)
+{
+    __atomic_store_n(&g_nv2a_intr_lock, 0, __ATOMIC_RELEASE);
+}
+#endif
+
+static uint32_t nv2a_intr_host_page(void)
+{
+#if defined(_WIN32)
+    return 0x1000u;
+#else
+    static uint32_t ps;
+    if (!ps) {
+        long v = sysconf(_SC_PAGESIZE);
+        ps = v > 0 ? (uint32_t)v : 0x1000u;
+    }
+    return ps;
+#endif
+}
+
+/* Trapped page holding an aperture offset (host page granularity), or -1. */
+static int nv2a_intr_page_index(uint32_t off)
+{
+    uint32_t ps = nv2a_intr_host_page();
+    int i;
+
+    for (i = 0; i < NV2A_INTR_NPAGES; i++) {
+        uint32_t lo = nv2a_intr_pages[i] & ~(ps - 1u);
+        if (off >= lo && off < lo + ps)
+            return i;
+    }
+    return -1;
+}
+
+static uint32_t nv2a_intr_raw(uint32_t off)
+{
+    uint32_t v;
+    memcpy(&v, (char *)g_nv2a_memory + off, 4);
+    return v;
+}
+
+/* Writable address of a trapped aperture offset, when the pages have an
+ * alias (POSIX); NULL when the caller must open the page itself. */
+static char *nv2a_intr_write_ptr(uint32_t off)
+{
+    uint32_t ps;
+    int i;
+
+    if (!g_nv2a_intr_alias[0])
+        return NULL;
+    ps = nv2a_intr_host_page();
+    for (i = 0; i < NV2A_INTR_NPAGES; i++) {
+        uint32_t lo = nv2a_intr_pages[i] & ~(ps - 1u);
+        if (off >= lo && off < lo + ps)
+            return (char *)g_nv2a_intr_alias[i] + (off - lo);
+    }
+    return NULL;
+}
+
+static void nv2a_intr_raw_set(uint32_t off, uint32_t v)
+{
+    char *a = nv2a_intr_write_ptr(off);
+    memcpy(a ? a : (char *)g_nv2a_memory + off, &v, 4);
+}
+
+/* Open/close the protected host page(s) named by mask (bit i = page i); the
+ * caller holds the model lock. Nothing to do when the pages have an alias:
+ * the guest view is read-only from arming on and stores go through it. */
+static void nv2a_intr_protect(unsigned mask, int writable)
+{
+    int i;
+
+    if (g_nv2a_intr_alias[0])
+        return;
+    for (i = 0; i < NV2A_INTR_NPAGES; i++) {
+        if (!(mask & (1u << i)))
+            continue;
+#if defined(_WIN32)
+        DWORD old;
+        VirtualProtect((char *)g_nv2a_memory + nv2a_intr_pages[i], 0x1000,
+                       writable ? PAGE_READWRITE : PAGE_READONLY, &old);
+#else
+        uint32_t ps = nv2a_intr_host_page();
+        mprotect((char *)g_nv2a_memory + (nv2a_intr_pages[i] & ~(ps - 1u)), ps,
+                 writable ? (PROT_READ | PROT_WRITE) : PROT_READ);
+#endif
+    }
+}
+
+#define nv2a_intr_open(mask)  nv2a_intr_protect((mask), 1)
+#define nv2a_intr_close(mask) nv2a_intr_protect((mask), 0)
+
+/* PMC_INTR_0 bit 12 follows PGRAPH_INTR: set while it has raised bits, clear
+ * when it has none. The pages involved are open. */
+static void nv2a_intr_pmc_refresh_locked(void)
+{
+    uint32_t pg = nv2a_intr_raw(XBOX_NV2A_INTR_PGRAPH_INTR);
+    uint32_t pmc = nv2a_intr_raw(XBOX_NV2A_INTR_PMC_INTR_0);
+    uint32_t want = pg ? (pmc | XBOX_NV2A_INTR_PMC_PGRAPH)
+                       : (pmc & ~XBOX_NV2A_INTR_PMC_PGRAPH);
+    if (want != pmc)
+        nv2a_intr_raw_set(XBOX_NV2A_INTR_PMC_INTR_0, want);
+}
+
+/* A write-1-to-clear store to a status register; the pages it and its
+ * aggregation touch are open. */
+static void nv2a_intr_w1c_locked(uint32_t off, uint32_t bits)
+{
+    nv2a_intr_raw_set(off, nv2a_intr_raw(off) & ~bits);
+    if (off == XBOX_NV2A_INTR_PGRAPH_INTR || off == XBOX_NV2A_INTR_PMC_INTR_0) {
+        nv2a_intr_pmc_refresh_locked();
+    } else if (off == XBOX_NV2A_INTR_PCRTC_INTR_0
+               && (bits & XBOX_NV2A_INTR_PCRTC_VBLANK)) {
+        nv2a_intr_raw_set(XBOX_NV2A_INTR_PMC_INTR_0,
+                          nv2a_intr_raw(XBOX_NV2A_INTR_PMC_INTR_0)
+                              & ~XBOX_NV2A_INTR_PMC_PCRTC);
+    }
+}
+
+static void nv2a_intr_store_bytes(uint32_t off, uint64_t val, int size)
+{
+    char *a = nv2a_intr_write_ptr(off);
+    char *p = a ? a : (char *)g_nv2a_memory + off;
+
+    if (a && (off & (nv2a_intr_host_page() - 1u)) + (uint32_t)size
+                 > nv2a_intr_host_page()) {
+        /* Across an alias page boundary (no register store does this): one
+         * byte at a time, each on its own alias. */
+        int k;
+        for (k = 0; k < size; k++) {
+            char *q = nv2a_intr_write_ptr(off + (uint32_t)k);
+            if (q)
+                *q = (char)(val >> (8 * k));
+        }
+        return;
+    }
+    if (size == 4) {
+        uint32_t v = (uint32_t)val;
+        memcpy(p, &v, 4);
+    } else if (size == 2) {
+        uint16_t v = (uint16_t)val;
+        memcpy(p, &v, 2);
+    } else if (size == 1) {
+        uint8_t v = (uint8_t)val;
+        memcpy(p, &v, 1);
+    } else if (size == 8) {
+        memcpy(p, &val, 8);
+    }
+}
+
+/* The bits of a store that land in the containing 32-bit register. */
+static uint32_t nv2a_intr_lane_bits(uint32_t off, uint64_t val, int size)
+{
+    if (size >= 4)
+        return (uint32_t)val;
+    if (size == 1)
+        return ((uint32_t)val & 0xFFu) << ((off & 3u) * 8u);
+    if (size == 2)
+        return ((uint32_t)val & 0xFFFFu) << ((off & 3u) * 8u);
+    return (uint32_t)val;
+}
+
+/* Apply a store to a trapped page (a guest write that faulted, or the model's
+ * own ack-clear). */
+static void nv2a_intr_guest_store(uint32_t off, uint64_t val, int size)
+{
+    int idx = nv2a_intr_page_index(off);
+    unsigned mask;
+    uint32_t bits;
+
+    if (idx < 0 || !g_nv2a_memory)
+        return;
+    if (size == 8 && (off & 3u) == 0) {
+        nv2a_intr_guest_store(off, (uint32_t)val, 4);
+        nv2a_intr_guest_store(off + 4u, (uint32_t)(val >> 32), 4);
+        return;
+    }
+    bits = nv2a_intr_lane_bits(off, val, size);
+    if (off == XBOX_NV2A_INTR_PGRAPH_INTR)
+        mask = (1u << 1) | (1u << 0);           /* PGRAPH page + PMC page */
+    else if (off == XBOX_NV2A_INTR_PCRTC_INTR_0)
+        mask = (1u << 2) | (1u << 0);           /* PCRTC page + PMC page */
+    else if (off == XBOX_NV2A_INTR_PMC_INTR_0)
+        mask = 1u << 0;
+    else
+        mask = 1u << (unsigned)idx;
+
+    nv2a_intr_lock();
+    nv2a_intr_open(mask);
+    if (off == XBOX_NV2A_INTR_PGRAPH_INTR || off == XBOX_NV2A_INTR_PMC_INTR_0
+            || off == XBOX_NV2A_INTR_PCRTC_INTR_0)
+        nv2a_intr_w1c_locked(off, bits);
+    else
+        nv2a_intr_store_bytes(off, val, size);
+    nv2a_intr_close(mask);
+    nv2a_intr_unlock();
+}
+
+uint32_t xbox_Nv2aRegRead(uint32_t offset)
+{
+    if (!g_nv2a_memory || offset > XBOX_NV2A_SIZE - 4u)
+        return 0;
+    return nv2a_intr_raw(offset);
+}
+
+void xbox_Nv2aRegWrite(uint32_t offset, uint32_t value)
+{
+    int idx;
+
+    if (!g_nv2a_memory || offset > XBOX_NV2A_SIZE - 4u)
+        return;
+    idx = g_nv2a_intr_trapped ? nv2a_intr_page_index(offset) : -1;
+    if (idx < 0) {
+        *(volatile uint32_t *)((char *)g_nv2a_memory + offset) = value;
+        return;
+    }
+    nv2a_intr_lock();
+    nv2a_intr_open(1u << (unsigned)idx);
+    nv2a_intr_store_bytes(offset, value, 4);
+    nv2a_intr_close(1u << (unsigned)idx);
+    nv2a_intr_unlock();
+}
+
+void xbox_Nv2aIntrRaise(uint32_t offset, uint32_t bits)
+{
+    unsigned mask;
+
+    if (!g_nv2a_memory)
+        return;
+    if (!g_nv2a_intr_trapped) {
+        *(volatile uint32_t *)((char *)g_nv2a_memory + offset) |= bits;
+        return;
+    }
+    if (offset == XBOX_NV2A_INTR_PGRAPH_INTR)
+        mask = (1u << 1) | (1u << 0);
+    else if (offset == XBOX_NV2A_INTR_PCRTC_INTR_0)
+        mask = (1u << 2) | (1u << 0);
+    else if (offset == XBOX_NV2A_INTR_PMC_INTR_0)
+        mask = 1u << 0;
+    else
+        return;
+    nv2a_intr_lock();
+    nv2a_intr_open(mask);
+    nv2a_intr_raw_set(offset, nv2a_intr_raw(offset) | bits);
+    if (offset == XBOX_NV2A_INTR_PGRAPH_INTR)
+        nv2a_intr_pmc_refresh_locked();
+    nv2a_intr_close(mask);
+    nv2a_intr_unlock();
+}
+
+void xbox_Nv2aIntrRaiseVblank(void)
+{
+    unsigned mask = (1u << 2) | (1u << 0);
+
+    if (!g_nv2a_memory)
+        return;
+    if (!g_nv2a_intr_trapped) {
+        *(volatile uint32_t *)((char *)g_nv2a_memory + XBOX_NV2A_INTR_PCRTC_INTR_0)
+            |= XBOX_NV2A_INTR_PCRTC_VBLANK;
+        *(volatile uint32_t *)((char *)g_nv2a_memory + XBOX_NV2A_INTR_PMC_INTR_0)
+            |= XBOX_NV2A_INTR_PMC_PCRTC;
+        return;
+    }
+    nv2a_intr_lock();
+    nv2a_intr_open(mask);
+    nv2a_intr_raw_set(XBOX_NV2A_INTR_PCRTC_INTR_0,
+                      nv2a_intr_raw(XBOX_NV2A_INTR_PCRTC_INTR_0)
+                          | XBOX_NV2A_INTR_PCRTC_VBLANK);
+    nv2a_intr_raw_set(XBOX_NV2A_INTR_PMC_INTR_0,
+                      nv2a_intr_raw(XBOX_NV2A_INTR_PMC_INTR_0)
+                          | XBOX_NV2A_INTR_PMC_PCRTC);
+    nv2a_intr_close(mask);
+    nv2a_intr_unlock();
+}
+
+void xbox_Nv2aIntrClear(uint32_t offset, uint32_t bits)
+{
+    unsigned mask;
+
+    if (!g_nv2a_memory)
+        return;
+    if (!g_nv2a_intr_trapped) {
+        *(volatile uint32_t *)((char *)g_nv2a_memory + offset) &= ~bits;
+        return;
+    }
+    if (offset == XBOX_NV2A_INTR_PGRAPH_INTR)
+        mask = (1u << 1) | (1u << 0);
+    else if (offset == XBOX_NV2A_INTR_PCRTC_INTR_0)
+        mask = (1u << 2) | (1u << 0);
+    else if (offset == XBOX_NV2A_INTR_PMC_INTR_0)
+        mask = 1u << 0;
+    else
+        return;
+    nv2a_intr_lock();
+    nv2a_intr_open(mask);
+    nv2a_intr_w1c_locked(offset, bits);
+    nv2a_intr_close(mask);
+    nv2a_intr_unlock();
+}
+
+/* The decoder callbacks: off is the aperture offset of the faulting register. */
+static uint64_t nv2a_intr_mmio_rd(void *dev, uint32_t off, int size)
+{
+    uint64_t v = 0;
+
+    (void)dev;
+    if (size > 8)
+        return 0;
+    memcpy(&v, (char *)g_nv2a_memory + off, (size_t)size);
+    return v;
+}
+
+static void nv2a_intr_mmio_wr(void *dev, uint32_t off, uint64_t val, int size)
+{
+    (void)dev;
+    nv2a_intr_guest_store(off, val, size);
+}
+
+static unsigned nv2a_intr_decode_fail;
+
+#if defined(_WIN32)
+/* A write fault on a trapped page: decode the store and apply it. */
+static int nv2a_intr_handle_win32(PCONTEXT ctx, uintptr_t fault)
+{
+    uint32_t off;
+    int ok;
+
+    if (!g_nv2a_intr_trapped || !g_nv2a_memory || !ctx)
+        return 0;
+    if (fault < (uintptr_t)g_nv2a_memory
+            || fault >= (uintptr_t)g_nv2a_memory + XBOX_NV2A_SIZE)
+        return 0;
+    off = (uint32_t)(fault - (uintptr_t)g_nv2a_memory);
+    if (nv2a_intr_page_index(off) < 0)
+        return 0;
+    ok = mmio_emulate(ctx, off, NULL, nv2a_intr_mmio_rd, nv2a_intr_mmio_wr);
+    if (!ok && nv2a_intr_decode_fail++ < 8) {
+        const uint8_t *ip = (const uint8_t *)(uintptr_t)ctx->Rip;
+        fprintf(stderr, "  [NV2A] undecoded store +0x%X at %p: %02X %02X %02X %02X %02X %02X\n",
+                off, (const void *)(uintptr_t)ctx->Rip,
+                ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
+        fflush(stderr);
+    }
+    return ok;
+}
+
+static LONG CALLBACK nv2a_intr_veh(PEXCEPTION_POINTERS ep)
+{
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+            || ep->ExceptionRecord->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (!nv2a_intr_handle_win32(ep->ContextRecord,
+                                (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1]))
+        return EXCEPTION_CONTINUE_SEARCH;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+int xbox_Nv2aIntrFault(void *ctx, uintptr_t fault_addr)
+{
+    return nv2a_intr_handle_win32((PCONTEXT)ctx, fault_addr);
+}
+#endif
+
+#if !defined(_WIN32) && (defined(__aarch64__) \
+        || (defined(__x86_64__) && defined(__linux__)))
+static int nv2a_intr_posix_fault(void *ucv, uintptr_t fault)
+{
+    uint32_t off;
+    int ok;
+
+    if (!g_nv2a_intr_trapped || !g_nv2a_memory)
+        return 0;
+    if (fault < (uintptr_t)g_nv2a_memory
+            || fault >= (uintptr_t)g_nv2a_memory + XBOX_NV2A_SIZE)
+        return 0;
+    off = (uint32_t)(fault - (uintptr_t)g_nv2a_memory);
+    if (nv2a_intr_page_index(off) < 0)
+        return 0;
+#if defined(__aarch64__)
+    ok = mmio_emulate_a64((ucontext_t *)ucv, off, NULL,
+                          nv2a_intr_mmio_rd, nv2a_intr_mmio_wr);
+#else
+    ok = mmio_emulate_x86_64((ucontext_t *)ucv, off, NULL,
+                             nv2a_intr_mmio_rd, nv2a_intr_mmio_wr);
+#endif
+    if (!ok && nv2a_intr_decode_fail++ < 8) {
+#if defined(__aarch64__)
+        const uint32_t *ip = (const uint32_t *)(uintptr_t)A64_CTX_PC((ucontext_t *)ucv);
+#else
+        const uint32_t *ip = (const uint32_t *)(uintptr_t)MMIO_CTX_PC((ucontext_t *)ucv);
+#endif
+        fprintf(stderr, "  [NV2A] undecoded store +0x%X at pc %p: %08X\n",
+                off, (const void *)ip, ip[0]);
+        fflush(stderr);
+    }
+    return ok;
+}
+#endif
+
+#if defined(_WIN32)
+static void *g_nv2a_intr_veh;
+#endif
+
+#if defined(__linux__) && !defined(_WIN32)
+/* Back the three pages with a memfd and map each a second time, writable, at
+ * an address the model keeps -- the guest view can then stay read-only. Falls
+ * back silently (anonymous pages, protection toggled per store) when the
+ * memfd or a mapping is refused. */
+static void nv2a_intr_alias_setup(void)
+{
+    uint32_t ps = nv2a_intr_host_page();
+    long fd;
+    int i, ok = 1;
+
+    if (g_nv2a_intr_alias[0])
+        return;
+    fd = syscall(__NR_memfd_create, "nv2a_intr", MFD_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (ftruncate((int)fd, (off_t)ps * NV2A_INTR_NPAGES) != 0) {
+        close((int)fd);
+        return;
+    }
+    for (i = 0; i < NV2A_INTR_NPAGES && ok; i++) {
+        char *page = (char *)g_nv2a_memory + (nv2a_intr_pages[i] & ~(ps - 1u));
+        off_t at = (off_t)ps * i;
+        void *view, *alias;
+
+        if (pwrite((int)fd, page, ps, at) != (ssize_t)ps)
+            ok = 0;
+        else if ((view = mmap(page, ps, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_FIXED, (int)fd, at)) == MAP_FAILED)
+            ok = 0;
+        else if ((alias = mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_SHARED,
+                               (int)fd, at)) == MAP_FAILED)
+            ok = 0;
+        else
+            g_nv2a_intr_alias[i] = alias;
+    }
+    close((int)fd);
+    if (!ok) {
+        for (i = 0; i < NV2A_INTR_NPAGES; i++)
+            if (g_nv2a_intr_alias[i]) {
+                munmap(g_nv2a_intr_alias[i], ps);
+                g_nv2a_intr_alias[i] = NULL;
+            }
+    }
+}
+#endif
+
+/* Map the interrupt pages read-only and install the fault path. Called once
+ * the aperture is mapped, in RECOMP_SWM_EXACT mode only. */
+static void nv2a_intr_arm(void)
+{
+    int i;
+
+    if (!g_nv2a_memory || g_nv2a_intr_trapped)
+        return;
+#if !defined(_WIN32) && !(defined(__aarch64__) \
+        || (defined(__x86_64__) && defined(__linux__)))
+    return;                     /* no decoder for this host's stores */
+#endif
+#if defined(__linux__) && !defined(_WIN32)
+    nv2a_intr_alias_setup();
+#endif
+    for (i = 0; i < NV2A_INTR_NPAGES; i++) {
+#if defined(_WIN32)
+        DWORD old;
+        if (!VirtualProtect((char *)g_nv2a_memory + nv2a_intr_pages[i], 0x1000,
+                            PAGE_READONLY, &old))
+            break;
+#else
+        uint32_t ps = nv2a_intr_host_page();
+        if (mprotect((char *)g_nv2a_memory
+                         + (nv2a_intr_pages[i] & ~(ps - 1u)), ps, PROT_READ) != 0)
+            break;
+#endif
+    }
+    if (i != NV2A_INTR_NPAGES) {
+        while (--i >= 0)
+            nv2a_intr_protect(1u << (unsigned)i, 1);
+        fprintf(stderr, "  NV2A: could not arm the interrupt W1C trap\n");
+        return;
+    }
+#if defined(_WIN32)
+    g_nv2a_intr_veh = AddVectoredExceptionHandler(1, nv2a_intr_veh);
+    if (!g_nv2a_intr_veh) {
+        for (i = 0; i < NV2A_INTR_NPAGES; i++)
+            nv2a_intr_protect(1u << (unsigned)i, 1);
+        fprintf(stderr, "  NV2A: could not arm the interrupt W1C trap\n");
+        return;
+    }
+#endif
+    g_nv2a_intr_trapped = 1;
+    fprintf(stderr, "  NV2A: interrupt registers write-1-to-clear"
+                    " (PGRAPH_INTR, PMC_INTR_0, PCRTC_INTR_0)\n");
+}
+
+static void nv2a_intr_disarm(void)
+{
+    if (!g_nv2a_intr_trapped)
+        return;
+    g_nv2a_intr_trapped = 0;
+#if defined(_WIN32)
+    if (g_nv2a_intr_veh) {
+        RemoveVectoredExceptionHandler(g_nv2a_intr_veh);
+        g_nv2a_intr_veh = NULL;
+    }
+#elif defined(__linux__)
+    {
+        int i;
+        for (i = 0; i < NV2A_INTR_NPAGES; i++)
+            if (g_nv2a_intr_alias[i]) {
+                munmap(g_nv2a_intr_alias[i], nv2a_intr_host_page());
+                g_nv2a_intr_alias[i] = NULL;
+            }
+    }
+#endif
+}
 
 /*
  * PFIFO channel DMA pointers. Software writes DMA_PUT and spins until the GPU
@@ -911,6 +1501,8 @@ int xbox_VehMmioFault(void *exception_pointers)
     if (!ep || ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
         return 0;
     fault = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+    if (nv2a_intr_handle_win32(ep->ContextRecord, fault))
+        return 1;
     if (!mmio_fault_va(fault, &va))
         return 0;
     if (va >= MMIO_APU_BASE && va < MMIO_APU_END)
@@ -945,6 +1537,8 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
          * nothing models the register. Gated here instead, the hook was never
          * reached without a model, and the first APU touch ended the run. */
         return apu_hook_handle_mmio_posix(ucv, fault, va, 0);
+    if (nv2a_intr_posix_fault(ucv, fault))
+        return 1;
     if (xbox_Ac97PosixFault(ucv, fault))
         return 1;
     if (xbox_OhciOwnsAddress(va))
@@ -1411,7 +2005,7 @@ void xbox_Nv2aSemaphoreRelease(uint32_t value)
     if (!nv2a_async())
         return;
     if (g_nv2a_memory)
-        *(volatile uint32_t *)((char *)g_nv2a_memory + 0x400B10) = value;
+        xbox_Nv2aRegWrite(0x400B10u, value);
     for (int i = 0; i < g_fence_mirror_count; i++) {
         uint32_t dev, get_ptr;
 
@@ -1537,6 +2131,7 @@ static void framebuffer_probe_tick(void)
 static void nv2a_ack_busy_bits(int flip_held)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+    int exact = xbox_Nv2aSwmExact();
 
     if (!regs)
         return;
@@ -1544,6 +2139,8 @@ static void nv2a_ack_busy_bits(int flip_held)
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
         uint32_t mask = NV2A_ACK[i].busy_mask;
+        if (exact && NV2A_ACK[i].offset == 0x400100u)
+            continue;               /* PGRAPH_INTR: guest writes clear it (W1C) */
         if (flip_held && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
             continue;
         /* Once the vblank is delivered its two bits belong to the
@@ -1850,7 +2447,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                  * NOP would have delivered is due: deliver it. D3D clears the
                  * event before each patch, so a wake nobody waits for does
                  * not carry over. */
-                if (get_va == put_va) {
+                if (get_va == put_va && !xbox_Nv2aSwmExact()) {
                     DWORD now = GetTickCount();
                     if (!idle_since)
                         idle_since = now;
@@ -2062,7 +2659,10 @@ static DWORD WINAPI nv2a_intr_thread(LPVOID param)
 
 static void xbox_Nv2aAckStart(void)
 {
-    CloseHandle(CreateThread(NULL, 0, nv2a_intr_thread, g_nv2a_memory, 0, NULL));
+    if (xbox_Nv2aSwmExact())
+        nv2a_intr_arm();        /* W1C model: pages read-only, faults serviced */
+    else
+        CloseHandle(CreateThread(NULL, 0, nv2a_intr_thread, g_nv2a_memory, 0, NULL));
     dsp_ack_init();
     poke_init();
     g_nv2a_ack_stop = 0;
@@ -4152,6 +4752,7 @@ void xbox_ProtectMirrorsForDebug(void)
 
 void xbox_MemoryLayoutShutdown(void)
 {
+    nv2a_intr_disarm();
     if (g_kernel_memory) {
         VirtualFree(g_kernel_memory, 0, MEM_RELEASE);
         g_kernel_memory = NULL;

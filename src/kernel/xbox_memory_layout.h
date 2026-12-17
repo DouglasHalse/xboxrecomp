@@ -182,6 +182,42 @@ void xbox_Nv2aFrameCounterFlip(void);
 /* A word of the NV2A register file (offset from the register base); NULL until
  * the aperture is mapped. */
 volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
+
+/* NV2A interrupt status registers (write-1-to-clear; RECOMP_SWM_EXACT). */
+#define XBOX_NV2A_INTR_PGRAPH_INTR  0x00400100u
+#define XBOX_NV2A_INTR_PGRAPH_NSOURCE 0x00400108u
+#define XBOX_NV2A_INTR_PGRAPH_TRAPPED_ADDR 0x00400704u
+#define XBOX_NV2A_INTR_PGRAPH_TRAPPED_DATA 0x00400708u
+#define XBOX_NV2A_INTR_PMC_INTR_0   0x00000100u
+#define XBOX_NV2A_INTR_PMC_INTR_EN_0 0x00000140u
+#define XBOX_NV2A_INTR_PCRTC_INTR_0 0x00600100u
+#define XBOX_NV2A_INTR_PGRAPH_ERROR 0x00100000u
+#define XBOX_NV2A_INTR_PMC_PGRAPH   0x00001000u
+#define XBOX_NV2A_INTR_PMC_PCRTC    0x01000000u
+#define XBOX_NV2A_INTR_PCRTC_VBLANK 0x00000001u
+
+/* Plain register write / read of the NV2A aperture, safe for registers on the
+ * trapped interrupt pages (the model opens the page for the store). For
+ * status registers use the Intr* calls: a plain write is not write-1-to-clear. */
+void xbox_Nv2aRegWrite(uint32_t offset, uint32_t value);
+uint32_t xbox_Nv2aRegRead(uint32_t offset);
+/* Raise bits in a status register (PGRAPH_INTR, PMC_INTR_0, PCRTC_INTR_0), as
+ * hardware does; PGRAPH_INTR updates the PMC aggregation bit 12. */
+void xbox_Nv2aIntrRaise(uint32_t offset, uint32_t bits);
+/* The vblank source: PCRTC_INTR_0 bit 0 and PMC_INTR_0 bit 24 together. */
+void xbox_Nv2aIntrRaiseVblank(void);
+/* Guest-style write-1-to-clear ack of status bits (the trap give-up path). */
+void xbox_Nv2aIntrClear(uint32_t offset, uint32_t bits);
+/* RECOMP_SWM_EXACT: the write-1-to-clear model and exact software-method trap
+ * (default on; =0 is the old pulse / wrapper / idle-wake behaviour). */
+int xbox_Nv2aSwmExact(void);
+
+#if defined(_WIN32)
+/* Win32 VEH helper for the trapped NV2A interrupt pages: pass the CONTEXT and
+ * the faulting address; 1 when the write was decoded and applied. */
+int xbox_Nv2aIntrFault(void *ctx, uintptr_t fault_addr);
+#endif
+
 /* Registered counters the title turned out to move itself (its vblank DPC),
  * which the toolkit has stopped bumping; for the [GPU] report. */
 uint32_t xbox_Nv2aFrameCountersOwned(void);

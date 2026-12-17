@@ -5187,16 +5187,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     }
     /* XDK D3D's KickOff (found in a title's statically linked D3D, which
      * reads it back; see d3d8ltcg-device-context.md) ends every kick with
-     * method 0x0310 on subchannel 5:
+     * method 0x0310 on subchannel 5. In SSX 3's build (XDK 5558) the word is
      *
-     *     ((pushbuffer_address * 8 | (fence & 0x1F)) << 2) | (wrap & 3)
+     *     (pushbuffer_address << 5) | (fence & 0x1F)
      *
-     * The GPU latches it into PGRAPH 0x400B10, and D3D waits there for the
-     * kick's fence bits. Unmodelled, 0x400B10 read 0 and the wait ended only
-     * when the semaphore happened to be a multiple of 32. (DMA_GET, which D3D
-     * reads next, is published by the walk itself; see nv2a_pb_scan.c. The
-     * marker's own address is behind the executor's read position, so it is
-     * not used for that.)
+     * and D3D compares the latch's low five bits with the fence
+     * (sub_00234850 @0x0023487A). The GPU latches it into PGRAPH 0x400B10,
+     * and D3D waits there for the kick's fence bits. Unmodelled, 0x400B10
+     * read 0 and the wait ended only when the semaphore happened to be a
+     * multiple of 32. (DMA_GET, which D3D reads next, is published by the
+     * walk itself; see nv2a_pb_scan.c. The marker's own address is behind
+     * the executor's read position, so it is not used for that.)
      *
      * D3D compares the latch's fence bits with the semaphore, so the two have
      * to tell the same story. When a back end names the semaphore the
@@ -5208,22 +5209,19 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * ever: the title froze at the first screen whose walk was long enough to
      * enter it. So for a mirrored fence the latch carries the mirror's fence
      * bits and the marker's address, which is what a GPU that had consumed
-     * everything would report. */
+     * everything would report. (The bits 2-6 layout some D3D builds use does
+     * not apply here.) */
     if (method == 0x0310 && subch == 5 && nv2a_pb_dma_walk()) {
-        volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
-
-        if (!r)
-            return;
         if (!s_sem_va) {
             uint32_t va = xbox_Nv2aFenceWordVa();
 
             if (va) {
                 uint32_t sem = *(volatile uint32_t *)
                                ((uint8_t *)xbox_GetMemoryOffset() + va);
-                param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
+                param = (param & ~0x1Fu) | (sem & 0x1Fu);
             }
         }
-        *r = param;
+        xbox_Nv2aRegWrite(0x400B10u, param);
         return;
     }
     if (subch != 0) {                      /* 3D class lives on subchannel 0 */

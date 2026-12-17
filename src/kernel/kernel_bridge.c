@@ -2922,6 +2922,30 @@ static volatile LONG64 g_nv2a_swm_raised_ms;
  * traps taken down by the title's handler wrapper. */
 static volatile LONG g_swm_idle_posted, g_swm_idle_busy, g_swm_raised,
                      g_swm_claimed, g_swm_declined, g_swm_noisr, g_swm_handled;
+/* RECOMP_SWM_STATS: traps whose ack came in the drain right after the raise,
+ * and traps that needed a later pass; set by kernel_swm_tick for the pass. */
+static volatile LONG g_swm_ack_first, g_swm_ack_late;
+static int g_swm_first_pass;
+
+/* RECOMP_SWM_EXACT (default on): the NV2A status registers are write-1-to-clear
+ * with the PMC aggregation (xbox_memory_layout.c), so D3D's own handler
+ * acknowledges the software-method trap and the workarounds stay off: no idle
+ * wake, no SWM pulse, no PGRAPH handler wrapper ack, no [BLOCK-RESCUE].
+ * RECOMP_SWM_EXACT=0 keeps the old behaviour behind the workarounds. */
+int xbox_Nv2aSwmExact(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_SWM_EXACT");
+        on = !(e && e[0] == '0');
+#if !defined(_WIN32) && !(defined(__aarch64__) \
+        || (defined(__x86_64__) && defined(__linux__)))
+        on = 0;                 /* no trapped-MMIO decoder for this host */
+#endif
+    }
+    return on;
+}
 
 static void swm_clear_regs(void);
 
@@ -2929,22 +2953,28 @@ static void swm_clear_regs(void);
  * value it read, which plain memory cannot tell from no write at all, and its
  * DPC re-reads PMC_INTR_0 and runs the handler again for as long as bit 12 is
  * set. So the trap is a pulse: cleared 2 ms after it is raised, by which time
- * the DPC (run straight after the ISR on the timer thread) has seen it. */
+ * the DPC (run straight after the ISR on the timer thread) has seen it. Only
+ * with RECOMP_SWM_EXACT=0: the W1C model takes the guest's own ack write. */
 void xbox_Nv2aSwmPulse(void)
 {
     /* Backstop only. A short pulse is not enough: every DPC pass inside the
      * window re-handles the same trap (SSX 3: one flip became thousands).
      * A title that needs this exact wraps its PGRAPH handler and calls
      * xbox_Nv2aSwmHandled -- see ssx3_overrides.c. */
+    if (xbox_Nv2aSwmExact())
+        return;
     if (InterlockedCompareExchange(&g_nv2a_swm_pending, 2, 2) == 2
         && (LONG64)GetTickCount64() - g_nv2a_swm_raised_ms >= 50)
         swm_clear_regs();
 }
 
 /* Called by a title's wrapper right after its PGRAPH interrupt handler has
- * run: the trap has been seen once, so it is taken down now. */
+ * run: the trap has been seen once, so it is taken down now. In exact mode the
+ * handler's own write-back clears PGRAPH_INTR, so there is nothing to do. */
 void xbox_Nv2aSwmHandled(void)
 {
+    if (xbox_Nv2aSwmExact())
+        return;
     InterlockedIncrement(&g_swm_handled);
     if (InterlockedCompareExchange(&g_nv2a_swm_pending, 2, 2) == 2)
         swm_clear_regs();
@@ -3016,9 +3046,15 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t method, uint32_t param)
     }
     if (InterlockedExchange(&g_nv2a_swm_pending, 0)) {
         static int said;
+        /* The 500 ms bound: the guest never acknowledged the trap. Release it
+         * so the FIFO is not stuck on a broken guest. */
+        if (xbox_Nv2aSwmExact())
+            xbox_Nv2aIntrClear(XBOX_NV2A_INTR_PGRAPH_INTR, XBOX_NV2A_INTR_PGRAPH_ERROR);
         if (!said++)
-            fprintf(stderr, "  [NV2A] software method 0x%04X(%u): no ISR took it\n",
-                    method, param);
+            fprintf(stderr, "  [NV2A] software method 0x%04X(%u): %s\n",
+                    method, param,
+                    xbox_Nv2aSwmExact() ? "trap not acked in 500 ms"
+                                        : "no ISR took it");
     }
 }
 
@@ -3029,6 +3065,8 @@ void xbox_Nv2aSoftwareMethod(uint32_t subch, uint32_t method, uint32_t param)
 void xbox_Nv2aIdleWake(void)
 {
     extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+    if (xbox_Nv2aSwmExact())
+        return;
     if (!xbox_GetConnectedInterrupt(3u))           /* NV2A_VECTOR */
         return;
     if (InterlockedCompareExchange(&g_nv2a_swm_pending, 1, 0) != 0) {
@@ -3050,6 +3088,35 @@ void xbox_Nv2aIdleWake(void)
 #define NV2A_PGRAPH_INTR_ERROR   0x00100000u
 #define NV2A_PMC_INTR_PGRAPH     0x00001000u
 
+static void swm_stats_tick(uint32_t data)
+{
+    static int stats = -1;
+    static unsigned cnt, five, first, late;
+    static DWORD win;
+
+    if (stats < 0)
+        stats = getenv("RECOMP_SWM_STATS") != NULL;
+    if (!stats)
+        return;
+    cnt++;
+    if (data == 5)
+        five++;
+    if (xbox_Nv2aSwmExact()) {
+        first += (unsigned)InterlockedExchange(&g_swm_ack_first, 0);
+        late  += (unsigned)InterlockedExchange(&g_swm_ack_late, 0);
+    }
+    if (GetTickCount() - win >= 1000) {
+        if (first || late)
+            fprintf(stderr, "  [SWM-TICK] %u delivered/s, %u of them NOP(5),"
+                    " acked first pass %u, later %u\n", cnt, five, first, late);
+        else
+            fprintf(stderr, "  [SWM-TICK] %u delivered/s, %u of them NOP(5)\n",
+                    cnt, five);
+        cnt = five = first = late = 0;
+        win = GetTickCount();
+    }
+}
+
 static void kernel_swm_tick(void)
 {
     static unsigned n;
@@ -3057,6 +3124,34 @@ static void kernel_swm_tick(void)
 
     if (InterlockedCompareExchange(&g_nv2a_swm_pending, 1, 1) != 1)
         return;
+    if (xbox_Nv2aSwmExact()) {
+        /* PGRAPH traps the software method: the trap registers, NSOURCE =
+         * NOTIFICATION, PGRAPH_INTR.ERROR; the PMC aggregation raises
+         * PMC_INTR_0 bit 12. D3D's handler acks by writing PGRAPH_INTR back
+         * (W1C) and the DPC reads PMC_INTR_0 until it is clear. */
+        xbox_Nv2aRegWrite(NV2A_PGRAPH_TRAPPED_ADDR, g_nv2a_swm_addr);
+        xbox_Nv2aRegWrite(NV2A_PGRAPH_TRAPPED_DATA, g_nv2a_swm_data);
+        xbox_Nv2aRegWrite(NV2A_PGRAPH_NSOURCE, 1);
+        xbox_Nv2aIntrRaise(NV2A_PGRAPH_INTR, NV2A_PGRAPH_INTR_ERROR);
+        g_nv2a_swm_raised_ms = (LONG64)GetTickCount64();
+        InterlockedExchange(&g_nv2a_swm_pending, 2);
+        g_swm_first_pass = 1;
+        claimed = kernel_call_isr(NV2A_VECTOR);
+        InterlockedIncrement(&g_swm_raised);
+        InterlockedIncrement(claimed > 0 ? &g_swm_claimed
+                             : claimed == 0 ? &g_swm_declined : &g_swm_noisr);
+        if (claimed < 0) {
+            /* No ISR connected: nothing will consume the trap, so take it
+             * down now rather than hold the FIFO to the 500 ms bound. */
+            xbox_Nv2aIntrClear(NV2A_PGRAPH_INTR, NV2A_PGRAPH_INTR_ERROR);
+        }
+        swm_stats_tick(g_nv2a_swm_data);
+        if (n++ < 3)
+            fprintf(stderr, "  [NV2A] software method 0x%04X(%u) -> ISR %s\n",
+                    g_nv2a_swm_addr & 0x1FFCu, g_nv2a_swm_data,
+                    claimed < 0 ? "not callable" : claimed ? "claimed it" : "declined it");
+        return;
+    }
     BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_TRAPPED_ADDR) = g_nv2a_swm_addr;
     BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_TRAPPED_DATA) = g_nv2a_swm_data;
     BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_NSOURCE)      = 1;   /* NOTIFICATION */
@@ -3068,22 +3163,7 @@ static void kernel_swm_tick(void)
     InterlockedIncrement(&g_swm_raised);
     InterlockedIncrement(claimed > 0 ? &g_swm_claimed
                          : claimed == 0 ? &g_swm_declined : &g_swm_noisr);
-    {
-        static int stats = -1;
-        static unsigned cnt, five;
-        static DWORD win;
-        if (stats < 0)
-            stats = getenv("RECOMP_SWM_STATS") != NULL;
-        if (stats) {
-            cnt++;
-            if (g_nv2a_swm_data == 5) five++;
-            if (GetTickCount() - win >= 1000) {
-                fprintf(stderr, "  [SWM-TICK] %u delivered/s, %u of them NOP(5)\n", cnt, five);
-                cnt = five = 0;
-                win = GetTickCount();
-            }
-        }
-    }
+    swm_stats_tick(g_nv2a_swm_data);
     if (n++ < 3)
         fprintf(stderr, "  [NV2A] software method 0x%04X(%u) -> ISR %s\n",
                 g_nv2a_swm_addr & 0x1FFCu, g_nv2a_swm_data,
@@ -3092,7 +3172,7 @@ static void kernel_swm_tick(void)
      * registers; they are cleared by the pulse above, or after the drain. */
 }
 
-static void swm_clear_regs(void)
+static void swm_clear_regs(void)     /* RECOMP_SWM_EXACT=0 only */
 {
     BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_INTR)    = 0;
     BRIDGE_MEM32(0xFD000000u + NV2A_PGRAPH_NSOURCE) = 0;
@@ -3103,6 +3183,28 @@ static void kernel_swm_done(void)
 {
     if (InterlockedCompareExchange(&g_nv2a_swm_pending, 2, 2) != 2)
         return;
+    if (xbox_Nv2aSwmExact()) {
+        /* The FIFO stays stalled at the trap until D3D's handler has acked
+         * PGRAPH_INTR.ERROR -- its write-back clears it through the W1C
+         * model. If the ISR was declined because PMC_INTR_EN_0 was down while
+         * the previous DPC ran, re-deliver once the mask is back up. */
+        if (xbox_Nv2aRegRead(NV2A_PGRAPH_INTR) & NV2A_PGRAPH_INTR_ERROR) {
+            if (BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_EN_0))
+                kernel_call_isr(NV2A_VECTOR);
+            g_swm_first_pass = 0;
+            return;
+        }
+        if (g_swm_first_pass) {
+            g_swm_first_pass = 0;
+            InterlockedIncrement(&g_swm_ack_first);
+        } else {
+            InterlockedIncrement(&g_swm_ack_late);
+        }
+        InterlockedExchange(&g_nv2a_swm_pending, 0);
+        if (g_nv2a_swm_done_event)
+            SetEvent(g_nv2a_swm_done_event);
+        return;
+    }
     swm_clear_regs();
     InterlockedExchange(&g_nv2a_swm_pending, 0);
     if (g_nv2a_swm_done_event)
@@ -3249,6 +3351,8 @@ static volatile LONG g_vbl_ack_owned;
  * did before the watch, so a DPC spinning on PMC_INTR_0 is let go. */
 int xbox_VblankAckHeld(void)
 {
+    if (xbox_Nv2aSwmExact())
+        return 0;               /* the guest's own W1C ack clears both bits */
     if (!g_vbl_ack_owned)
         return 0;
     if (g_vbl_tick_busy)
@@ -3298,6 +3402,13 @@ static BOOL CALLBACK kernel_vblank_ack_init(PINIT_ONCE o, PVOID p, PVOID *c)
  * blocked behind it, until the nv2a-ack backstop a second later. */
 static void kernel_vblank_arm(int raised)
 {
+    if (xbox_Nv2aSwmExact()) {
+        /* W1C PCRTC_INTR_0: the guest's vblank DPC writes 1 and the model
+         * clears PCRTC_INTR_0 bit 0 and PMC_INTR_0 bit 24 at once. No watcher
+         * and no pre-clear: PCRTC bit 0 stays up until the guest acks it. */
+        InterlockedExchange(&g_vbl_tick_busy, 0);
+        return;
+    }
     if (!InitOnceExecuteOnce(&g_vbl_ack_once, kernel_vblank_ack_init, NULL, NULL)) {
         InterlockedExchange(&g_vbl_tick_busy, 0);
         return;
@@ -3446,6 +3557,16 @@ static void kernel_vblank_on_holder(void)
 int xbox_VblankRaiseBits(volatile uint32_t *pcrtc_intr, volatile uint32_t *pmc_intr,
                          volatile uint32_t *pmc_intr_en, volatile LONG *tick_busy)
 {
+    if (xbox_Nv2aSwmExact()) {
+        /* Read the enable through the model: an interlocked compare-exchange
+         * on the word is a store to the read-only page. */
+        if (!xbox_Nv2aRegRead(NV2A_PMC_INTR_EN_0)) {
+            xbox_Nv2aIntrRaise(NV2A_PMC_INTR_0, NV2A_PMC_INTR_PCRTC);
+            return 0;
+        }
+        xbox_Nv2aIntrRaiseVblank();
+        return 1;
+    }
     /* Interlocked read: the enable is the holder's ISR and DPC writing. */
     if (!InterlockedCompareExchange((volatile LONG *)pmc_intr_en, 0, 0)) {
         InterlockedOr((volatile LONG *)pmc_intr, (LONG)NV2A_PMC_INTR_PCRTC);
@@ -3742,8 +3863,12 @@ static void kernel_vblank_tick(void)
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return;
 
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
+    if (xbox_Nv2aSwmExact()) {
+        xbox_Nv2aIntrRaiseVblank();
+    } else {
+        BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
+        BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
+    }
 
     {
         static unsigned n;
