@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <string.h>
+#include <ctype.h>
 #include <time.h>
 
 extern ptrdiff_t g_xbox_mem_offset;
@@ -37,10 +39,37 @@ ULONG_PTR xbox_kernel_thunk_table[XBOX_KERNEL_THUNK_TABLE_SIZE] = {0};
  * Logging Implementation
  * ============================================================================ */
 
-static FILE* g_log_file = NULL;
-static int   g_log_level = XBOX_LOG_INFO;
+static int   g_log_level = XBOX_LOG_WARN;
 static CRITICAL_SECTION g_log_cs;
 static BOOL  g_log_cs_init = FALSE;
+
+/* The port's RECOMP_LOG_LEVEL setting (src/log.c): the same level names and
+ * digits, mapped onto the toolkit's levels (ERROR 0 .. TRACE 4). */
+static int xbox_log_level_from_port(const char* s)
+{
+    static const struct { const char* name; int level; } k[] = {
+        {"trace", XBOX_LOG_TRACE}, {"everything", XBOX_LOG_TRACE},
+        {"debug", XBOX_LOG_DEBUG}, {"detailed", XBOX_LOG_DEBUG},
+        {"info", XBOX_LOG_INFO}, {"normal", XBOX_LOG_INFO},
+        {"warn", XBOX_LOG_WARN}, {"warning", XBOX_LOG_WARN}, {"warnings", XBOX_LOG_WARN},
+        {"error", XBOX_LOG_ERROR}, {"errors", XBOX_LOG_ERROR},
+        {"critical", XBOX_LOG_ERROR}, {"crit", XBOX_LOG_ERROR},
+    };
+    char low[16];
+    unsigned i;
+
+    if (s[0] >= '0' && s[0] <= '5' && !s[1]) {
+        int lv = s[0] - '0';
+        return lv >= XBOX_LOG_TRACE ? XBOX_LOG_ERROR : XBOX_LOG_TRACE - lv;
+    }
+    for (i = 0; i + 1 < sizeof low && s[i]; i++)
+        low[i] = (char)tolower((unsigned char)s[i]);
+    low[i] = 0;
+    for (i = 0; i < sizeof k / sizeof k[0]; i++)
+        if (!strcmp(low, k[i].name))
+            return k[i].level;
+    return XBOX_LOG_WARN;
+}
 
 static const char* xbox_log_level_str(int level)
 {
@@ -70,15 +99,15 @@ void xbox_log(int level, const char* subsystem, const char* fmt, ...)
     if (g_log_cs_init)
         EnterCriticalSection(&g_log_cs);
 
-    FILE* out = g_log_file ? g_log_file : stderr;
-    fprintf(out, "[%s] %s [%-6s] ", timestamp, xbox_log_level_str(level), subsystem);
+    /* stderr: the port's log pipe -- stderr.log and logcat on Android */
+    fprintf(stderr, "[%s] %s [%-6s] ", timestamp, xbox_log_level_str(level), subsystem);
 
     va_start(args, fmt);
-    vfprintf(out, fmt, args);
+    vfprintf(stderr, fmt, args);
     va_end(args);
 
-    fprintf(out, "\n");
-    fflush(out);
+    fprintf(stderr, "\n");
+    fflush(stderr);
 
     if (g_log_cs_init)
         LeaveCriticalSection(&g_log_cs);
@@ -333,7 +362,10 @@ ULONG_PTR xbox_resolve_ordinal(ULONG ordinal)
     case 164: return (ULONG_PTR)&xbox_LaunchDataPage;
 
     default:
-        xbox_log(XBOX_LOG_ERROR, XBOX_LOG_THUNK,
+        /* the table scan at init asks about every slot; the inventory is
+         * DEBUG, a call into a slot that stayed unresolved is
+         * xbox_unresolved_thunk's ERROR */
+        xbox_log(XBOX_LOG_DEBUG, XBOX_LOG_THUNK,
             "Unresolved kernel ordinal %u", ordinal);
         return 0;
     }
@@ -403,15 +435,20 @@ void xbox_kernel_init(void)
     InitializeCriticalSection(&g_log_cs);
     g_log_cs_init = TRUE;
 
-    /* Try to open log file, fall back to stderr */
-    g_log_file = fopen("xbox_kernel.log", "w");
-
-    /* Set log level from environment variable if present */
-    const char* log_env = getenv("XBOX_LOG_LEVEL");
-    if (log_env) {
-        g_log_level = atoi(log_env);
-        if (g_log_level < XBOX_LOG_ERROR) g_log_level = XBOX_LOG_ERROR;
-        if (g_log_level > XBOX_LOG_TRACE) g_log_level = XBOX_LOG_TRACE;
+    /* XBOX_LOG_LEVEL (0-4) overrides; otherwise the port's RECOMP_LOG_LEVEL;
+     * otherwise WARN. */
+    g_log_level = XBOX_LOG_WARN;
+    {
+        const char* log_env = getenv("XBOX_LOG_LEVEL");
+        if (log_env && *log_env) {
+            g_log_level = atoi(log_env);
+            if (g_log_level < XBOX_LOG_ERROR) g_log_level = XBOX_LOG_ERROR;
+            if (g_log_level > XBOX_LOG_TRACE) g_log_level = XBOX_LOG_TRACE;
+        } else {
+            log_env = getenv("RECOMP_LOG_LEVEL");
+            if (log_env && *log_env)
+                g_log_level = xbox_log_level_from_port(log_env);
+        }
     }
 
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
@@ -493,12 +530,6 @@ void xbox_kernel_shutdown(void)
 {
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
         "=== Xbox Kernel Replacement Layer shutting down ===");
-
-    /* Close log file */
-    if (g_log_file) {
-        fclose(g_log_file);
-        g_log_file = NULL;
-    }
 
     if (g_log_cs_init) {
         DeleteCriticalSection(&g_log_cs);
