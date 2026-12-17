@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <dirent.h>
@@ -1109,6 +1110,39 @@ static int ftrace_on(void)
 }
 #define FTRACE(...) do { if (ftrace_on()) { fprintf(stderr, "  [FTRACE] " __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
+/* File-operation failures that used to be silent in a release build (the
+ * XBOX_TRACE lines are compiled out, and xbox_log drops WARN and above by
+ * default). The game's eagl layer retries one open/read/seek eight times and
+ * then halts on its disc-problem screen, so an ordinary user log needs to
+ * name the operation that failed. Capped so a failing title cannot flood the
+ * log. */
+static void file_fail_note(const char *fmt, ...)
+{
+    static int n;
+    va_list ap;
+
+    if (n > 8) {
+        if (n == 9) {
+            fprintf(stderr, "  [FILE] (further file failures suppressed)\n");
+            n++;
+        }
+        return;
+    }
+    n++;
+    fputs("  [FILE] ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static const char *file_note_path(HANDLE h)
+{
+    const char *p = w32_handle_path(h);
+    return p ? p : "?";
+}
+
 /* Convert Xbox access mask + disposition to POSIX open() flags. */
 static int posix_open_flags(ACCESS_MASK access, ULONG disposition)
 {
@@ -1496,6 +1530,7 @@ NTSTATUS __stdcall xbox_NtReadFile(
 
     int fd = w32_handle_fd(FileHandle);
     if (fd < 0) {
+        file_fail_note("NtReadFile invalid handle %p", FileHandle);
         IoStatusBlock->Status = STATUS_INVALID_HANDLE;
         return STATUS_INVALID_HANDLE;
     }
@@ -1514,10 +1549,14 @@ NTSTATUS __stdcall xbox_NtReadFile(
                                    ? (unsigned long long)ByteOffset->QuadPart : *ipos;
             long long r;
             e.offset = ioff; e.size = isize; e.is_dir = 0; e.node = inode;
+            errno = 0;
             r = xiso_pread(xbox_XisoMounted(), &e, Buffer, Length, pos);
             FTRACE("read image %s off=%llu len=%u -> %lld", w32_handle_path(FileHandle), pos,
                    (unsigned)Length, r);
             if (r < 0) {
+                file_fail_note("NtReadFile failed: %s off=%llu len=%u errno=%d (%s)",
+                               file_note_path(FileHandle), pos, (unsigned)Length,
+                               errno, strerror(errno));
                 IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
                 IoStatusBlock->Information = 0;
                 return STATUS_UNSUCCESSFUL;
@@ -1525,6 +1564,8 @@ NTSTATUS __stdcall xbox_NtReadFile(
             *ipos = pos + (unsigned long long)r;
             IoStatusBlock->Information = (ULONG_PTR)r;
             if (r == 0 && Length > 0) {
+                file_fail_note("NtReadFile past EOF: %s off=%llu len=%u size=%llu",
+                               file_note_path(FileHandle), pos, (unsigned)Length, isize);
                 IoStatusBlock->Status = STATUS_END_OF_FILE;
                 return STATUS_END_OF_FILE;
             }
@@ -1550,7 +1591,12 @@ NTSTATUS __stdcall xbox_NtReadFile(
     FTRACE("read %s off=%lld len=%u -> %zd", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
            ByteOffset ? (long long)ByteOffset->QuadPart : -1LL, (unsigned)Length, n);
     if (n < 0) {
-        XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
+        int e = errno;
+        long long at = (ByteOffset && ByteOffset->QuadPart >= 0)
+                     ? (long long)ByteOffset->QuadPart : (long long)lseek(fd, 0, SEEK_CUR);
+        XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, e);
+        file_fail_note("NtReadFile failed: %s off=%lld len=%u errno=%d (%s)",
+                       file_note_path(FileHandle), at, (unsigned)Length, e, strerror(e));
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
         IoStatusBlock->Information = 0;
         return STATUS_UNSUCCESSFUL;
@@ -1558,6 +1604,12 @@ NTSTATUS __stdcall xbox_NtReadFile(
 
     IoStatusBlock->Information = (ULONG_PTR)n;
     if (n == 0 && Length > 0) {
+        long long at = (ByteOffset && ByteOffset->QuadPart >= 0)
+                     ? (long long)ByteOffset->QuadPart : (long long)lseek(fd, 0, SEEK_CUR);
+        struct stat st;
+        long long size = fstat(fd, &st) == 0 ? (long long)st.st_size : -1;
+        file_fail_note("NtReadFile past EOF: %s off=%lld len=%u size=%lld",
+                       file_note_path(FileHandle), at, (unsigned)Length, size);
         IoStatusBlock->Status = STATUS_END_OF_FILE;
         return STATUS_END_OF_FILE;
     }
@@ -1599,7 +1651,13 @@ NTSTATUS __stdcall xbox_NtWriteFile(
     FTRACE("write %s off=%lld len=%u -> %zd", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
            ByteOffset ? (long long)ByteOffset->QuadPart : -1LL, (unsigned)Length, n);
     if (n < 0) {
-        XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
+        int e = errno;
+        XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, e);
+        file_fail_note("NtWriteFile failed: %s off=%lld len=%u errno=%d (%s)",
+                       file_note_path(FileHandle),
+                       ByteOffset && ByteOffset->QuadPart >= 0
+                           ? (long long)ByteOffset->QuadPart : (long long)lseek(fd, 0, SEEK_CUR),
+                       (unsigned)Length, e, strerror(e));
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
         IoStatusBlock->Information = 0;
         return STATUS_UNSUCCESSFUL;
@@ -1644,12 +1702,19 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
     PVOID FileInformation, ULONG Length, XBOX_FILE_INFORMATION_CLASS FileInformationClass)
 {
     (void)Length;
-    if (!IoStatusBlock || !FileInformation)
+    if (!IoStatusBlock || !FileInformation) {
+        file_fail_note("NtQueryInformationFile class %u failed: %s status=%08X",
+                       (unsigned)FileInformationClass, "?", (unsigned)STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
+    }
 
     int fd = w32_handle_fd(FileHandle);
-    if (fd < 0)
+    if (fd < 0) {
+        file_fail_note("NtQueryInformationFile class %u failed: %s status=%08X",
+                       (unsigned)FileInformationClass, file_note_path(FileHandle),
+                       (unsigned)STATUS_INVALID_HANDLE);
         return STATUS_INVALID_HANDLE;
+    }
 
     FTRACE("queryinfo %s class=%d", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
            (int)FileInformationClass);
@@ -1662,8 +1727,13 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         /* Not for a position query: XAPI SetEndOfFile makes one before it
          * sets the end of file, and a pending overwrite must survive it. */
         overwrite_settle(fd);
-        if (fstat(fd, &st) != 0)
+        if (fstat(fd, &st) != 0) {
+            int e = errno;
+            file_fail_note("NtQueryInformationFile class %u failed: %s status=%08X (fstat errno=%d %s)",
+                           (unsigned)FileInformationClass, file_note_path(FileHandle),
+                           (unsigned)STATUS_UNSUCCESSFUL, e, strerror(e));
             return STATUS_UNSUCCESSFUL;
+        }
     }
 
     switch (FileInformationClass) {
@@ -1692,7 +1762,13 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
             off_t pos = iso_pos ? (off_t)*iso_pos : lseek(fd, 0, SEEK_CUR);
-            if (pos < 0) return STATUS_UNSUCCESSFUL;
+            if (pos < 0) {
+                int e = errno;
+                file_fail_note("NtQueryInformationFile class %u failed: %s status=%08X (lseek errno=%d %s)",
+                               (unsigned)FileInformationClass, file_note_path(FileHandle),
+                               (unsigned)STATUS_UNSUCCESSFUL, e, strerror(e));
+                return STATUS_UNSUCCESSFUL;
+            }
             info->CurrentByteOffset.QuadPart = pos;
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_POSITION_INFORMATION);
@@ -1714,6 +1790,9 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         default:
             xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                 "NtQueryInformationFile: unhandled class %d", FileInformationClass);
+            file_fail_note("NtQueryInformationFile class %u failed: %s status=%08X",
+                           (unsigned)FileInformationClass, file_note_path(FileHandle),
+                           (unsigned)STATUS_NOT_IMPLEMENTED);
             return STATUS_NOT_IMPLEMENTED;
     }
 }
@@ -1723,12 +1802,19 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     PVOID FileInformation, ULONG Length, XBOX_FILE_INFORMATION_CLASS FileInformationClass)
 {
     (void)Length;
-    if (!IoStatusBlock || !FileInformation)
+    if (!IoStatusBlock || !FileInformation) {
+        file_fail_note("NtSetInformationFile class %u failed: %s status=%08X",
+                       (unsigned)FileInformationClass, "?", (unsigned)STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
+    }
 
     int fd = w32_handle_fd(FileHandle);
-    if (fd < 0)
+    if (fd < 0) {
+        file_fail_note("NtSetInformationFile class %u failed: %s status=%08X",
+                       (unsigned)FileInformationClass, file_note_path(FileHandle),
+                       (unsigned)STATUS_INVALID_HANDLE);
         return STATUS_INVALID_HANDLE;
+    }
 
     FTRACE("setinfo %s class=%d", w32_handle_path(FileHandle) ? w32_handle_path(FileHandle) : "?",
            (int)FileInformationClass);
@@ -1737,8 +1823,12 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
         if (w32_handle_iso(FileHandle, NULL, NULL, NULL, &ipos)) {
             if (FileInformationClass == XboxFilePositionInformation) {
                 PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-                if (info->CurrentByteOffset.QuadPart < 0)
+                if (info->CurrentByteOffset.QuadPart < 0) {
+                    file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (negative offset)",
+                                   (unsigned)FileInformationClass, file_note_path(FileHandle),
+                                   (unsigned)STATUS_INVALID_PARAMETER);
                     return STATUS_INVALID_PARAMETER;
+                }
                 *ipos = (unsigned long long)info->CurrentByteOffset.QuadPart;
                 IoStatusBlock->Status = STATUS_SUCCESS;
                 return STATUS_SUCCESS;
@@ -1747,6 +1837,9 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 IoStatusBlock->Status = STATUS_SUCCESS;
                 return STATUS_SUCCESS;
             }
+            file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (disc image is read-only)",
+                           (unsigned)FileInformationClass, file_note_path(FileHandle),
+                           (unsigned)STATUS_MEDIA_WRITE_PROTECTED);
             IoStatusBlock->Status = STATUS_MEDIA_WRITE_PROTECTED;
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
@@ -1754,8 +1847,13 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
+            if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0) {
+                int e = errno;
+                file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (lseek errno=%d %s)",
+                               (unsigned)FileInformationClass, file_note_path(FileHandle),
+                               (unsigned)STATUS_UNSUCCESSFUL, e, strerror(e));
                 return STATUS_UNSUCCESSFUL;
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1766,12 +1864,20 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
             /* Needs write access, as on the Xbox (see handle_may_write in
              * the Win32 backend). */
             if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+                file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (read-only handle)",
+                               (unsigned)FileInformationClass, file_note_path(FileHandle),
+                               (unsigned)STATUS_ACCESS_DENIED);
                 IoStatusBlock->Status = STATUS_ACCESS_DENIED;
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_take(fd);
-            if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
+            if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0) {
+                int e = errno;
+                file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (ftruncate errno=%d %s)",
+                               (unsigned)FileInformationClass, file_note_path(FileHandle),
+                               (unsigned)STATUS_UNSUCCESSFUL, e, strerror(e));
                 return STATUS_UNSUCCESSFUL;
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1788,13 +1894,21 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
             struct stat st;
             if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+                file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (read-only handle)",
+                               (unsigned)FileInformationClass, file_note_path(FileHandle),
+                               (unsigned)STATUS_ACCESS_DENIED);
                 IoStatusBlock->Status = STATUS_ACCESS_DENIED;
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_settle(fd);
             if (fstat(fd, &st) == 0 && (off_t)info->EndOfFile.QuadPart < st.st_size
-                    && ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
+                    && ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0) {
+                int e = errno;
+                file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (ftruncate errno=%d %s)",
+                               (unsigned)FileInformationClass, file_note_path(FileHandle),
+                               (unsigned)STATUS_UNSUCCESSFUL, e, strerror(e));
                 return STATUS_UNSUCCESSFUL;
+            }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
         }
@@ -1809,9 +1923,13 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                     /* A directory (XDeleteSaveGame removes the save's own
                      * folder last) needs rmdir; unlink fails on it. (PR #33) */
                     if (unlink(p) != 0 && rmdir(p) != 0) {
-                        FTRACE("delete-on-close %s: %s", p, strerror(errno));
-                        IoStatusBlock->Status = errno == ENOTEMPTY ? STATUS_DIRECTORY_NOT_EMPTY
-                                                                  : errno_to_status(errno);
+                        int e = errno;
+                        FTRACE("delete-on-close %s: %s", p, strerror(e));
+                        IoStatusBlock->Status = e == ENOTEMPTY ? STATUS_DIRECTORY_NOT_EMPTY
+                                                               : errno_to_status(e);
+                        file_fail_note("NtSetInformationFile class %u failed: %s status=%08X (delete errno=%d %s)",
+                                       (unsigned)FileInformationClass, p,
+                                       (unsigned)IoStatusBlock->Status, e, strerror(e));
                         return IoStatusBlock->Status;
                     }
                 }
@@ -1832,6 +1950,9 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
             fprintf(stderr, "  [FILE] NtSetInformationFile: unhandled class %d\n",
                     (int)FileInformationClass);
             fflush(stderr);
+            file_fail_note("NtSetInformationFile class %u failed: %s status=%08X",
+                           (unsigned)FileInformationClass, file_note_path(FileHandle),
+                           (unsigned)STATUS_NOT_IMPLEMENTED);
             return STATUS_NOT_IMPLEMENTED;
     }
 }
