@@ -19,11 +19,13 @@
  */
 #include "touch_pad.h"
 #include "touch_pad_policy.h"
+#include "touch_pad_dpad.h"
 
 #if defined(__ANDROID__)
 
 #include <android/log.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,9 +123,9 @@ static float   s_stick_x[2], s_stick_y[2];
 static float   s_stick_ox[2], s_stick_oy[2];
 static int     s_stick_owned[2];
 
-typedef struct { SDL_FingerID id; int ctrl; unsigned buttons; } finger;
-static finger  s_fingers[MAX_FINGERS];
+static touch_finger s_fingers[MAX_FINGERS];
 static int     s_nfingers;
+static unsigned s_buttons_logged; /* the union the trace last printed */
 
 /* Where the face diamond was built, so its zone can be derived from a touch. */
 static float   s_face_cx, s_face_cy, s_face_r;
@@ -132,14 +134,115 @@ static float   s_face_cx, s_face_cy, s_face_r;
  * between directions the way a thumb moves across the pad on the console, which
  * is the only way to hold a diagonal (down+left) with one thumb. Direction
  * changes are measured from where that finger landed, so a small move is
- * enough and the finger never has to reach the far arrow. */
-static int     s_dp_id = -1;      /* finger holding the D-pad, -1 = none */
-static float   s_dp_ox, s_dp_oy;  /* where it landed */
-static int     s_dp_bits;         /* 1 up, 2 down, 4 left, 8 right */
-
-#define DPAD_SWITCH 0.042f        /* x window height: move this far to switch */
+ * enough and the finger never has to reach the far arrow. Each finger on the
+ * D-pad keeps its own directions (touch_pad_dpad.h), so a second finger can
+ * hold a second direction and no other control can clear either. */
 
 static SDL_Texture *s_disc;       /* white circle, tinted per use */
+
+/* Dev-only multi-touch script. The shell `input` command has one pointer, so a
+ * two-finger gesture is only reachable on a phone by pushing synthetic
+ * SDL_FINGER* events through the normal event queue, which fb_present_sdl.c
+ * polls and hands to touch_pad_event() like any finger.
+ * RECOMP_TOUCH_SCRIPT="1500:down:0:562:759;3500:down:1:1778:969;..." -- steps
+ * are <at_ms>:down|move|up:<finger id>:<x>:<y>, x/y in window pixels, times
+ * from the pad coming up. Off unless set. */
+#define TOUCH_SCRIPT_MAX 64
+
+typedef struct {
+    unsigned long at_ms;
+    Uint32        type;
+    SDL_FingerID  id;
+    float         x, y;
+} touch_step;
+
+static touch_step s_tscript[TOUCH_SCRIPT_MAX];
+static int        s_tscript_n = -1;
+
+static int touch_script_parse(const char *spec)
+{
+    int n = 0;
+
+    while (*spec && n < TOUCH_SCRIPT_MAX) {
+        touch_step *st = &s_tscript[n];
+        char kind[16] = "";
+        long long id = 0;
+        double x = 0.0, y = 0.0;
+        unsigned long at = 0;
+        int used = 0;
+
+        if (sscanf(spec, "%lu:%15[a-z]:%lld:%lf:%lf%n",
+                   &at, kind, &id, &x, &y, &used) != 5)
+            break;
+        if (!strcmp(kind, "down")) st->type = SDL_FINGERDOWN;
+        else if (!strcmp(kind, "move")) st->type = SDL_FINGERMOTION;
+        else if (!strcmp(kind, "up")) st->type = SDL_FINGERUP;
+        else break;
+        st->at_ms = at;
+        st->id = (SDL_FingerID)id;
+        st->x = (float)x;
+        st->y = (float)y;
+        n++;
+        spec += used;
+        while (*spec == ';' || *spec == ',' || *spec == ' ')
+            spec++;
+    }
+    return n;
+}
+
+static void *touch_script_thread(void *unused)
+{
+    unsigned long start = SDL_GetTicks();
+    int i;
+
+    (void)unused;
+    for (i = 0; i < s_tscript_n; i++) {
+        unsigned long due = start + s_tscript[i].at_ms;
+        SDL_Event ev;
+
+        while ((long)(due - SDL_GetTicks()) > 0)
+            SDL_Delay(10);
+        while (__atomic_load_n(&s_win_w, __ATOMIC_RELAXED) <= 0 ||
+               __atomic_load_n(&s_win_h, __ATOMIC_RELAXED) <= 0)
+            SDL_Delay(10);
+        SDL_zero(ev);
+        ev.type = s_tscript[i].type;
+        ev.tfinger.type = s_tscript[i].type;
+        ev.tfinger.timestamp = SDL_GetTicks();
+        ev.tfinger.touchId = 1;
+        ev.tfinger.fingerId = s_tscript[i].id;
+        ev.tfinger.x = s_tscript[i].x / (float)__atomic_load_n(&s_win_w, __ATOMIC_RELAXED);
+        ev.tfinger.y = s_tscript[i].y / (float)__atomic_load_n(&s_win_h, __ATOMIC_RELAXED);
+        ev.tfinger.pressure = 1.0f;
+        if (!SDL_PushEvent(&ev))
+            TLOG("script: push %d failed: %s", i, SDL_GetError());
+        TLOG("script %lu: %s id=%lld %.0f,%.0f", s_tscript[i].at_ms,
+             s_tscript[i].type == SDL_FINGERDOWN ? "down" :
+             s_tscript[i].type == SDL_FINGERUP ? "up" : "move",
+             (long long)s_tscript[i].id, (double)s_tscript[i].x,
+             (double)s_tscript[i].y);
+    }
+    return NULL;
+}
+
+static void touch_script_start(void)
+{
+    const char *spec;
+    pthread_t th;
+
+    if (s_tscript_n >= 0)
+        return;
+    spec = getenv("RECOMP_TOUCH_SCRIPT");
+    s_tscript_n = 0;
+    if (!spec || !*spec)
+        return;
+    s_tscript_n = touch_script_parse(spec);
+    TLOG("script of %d step(s)", s_tscript_n);
+    if (s_tscript_n > 0 && pthread_create(&th, NULL, touch_script_thread, NULL) != 0) {
+        TLOG("script: thread start failed");
+        s_tscript_n = 0;
+    }
+}
 
 /* ---- layout (identical formulas to the original) ---------------------- */
 
@@ -520,8 +623,7 @@ static void release_all(void)
     s_nfingers = 0;
     s_stick_x[0] = s_stick_x[1] = s_stick_y[0] = s_stick_y[1] = 0.0f;
     s_stick_owned[0] = s_stick_owned[1] = 0;
-    s_dp_id = -1;
-    s_dp_bits = 0;
+    s_buttons_logged = 0;
 }
 
 static void touch_report(uint8_t *out)
@@ -578,6 +680,11 @@ static void touch_report(uint8_t *out)
 
 /* ---- the D-pad -------------------------------------------------------- */
 
+static void apply_buttons(const control *c);
+
+static const int   kArrowOrder[4] = { BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT };
+static const char *const kArrowName[4] = { "up", "down", "left", "right" };
+
 static int arrow_index(const control *c, int button)
 {
     int i;
@@ -588,29 +695,20 @@ static int arrow_index(const control *c, int button)
     return -1;
 }
 
-static void dpad_apply(const control *c, int bits)
+static int arrow_dir_of(int button)
 {
-    static const int order[4] = { BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT };
-    static const char *name[4] = { "up", "down", "left", "right" };
     int i;
 
-    for (i = 0; i < 4; i++) {
-        int on = (bits >> i) & 1;
-        int idx = arrow_index(c, order[i]);
-
-        if (idx < 0 || s_held[idx] == on)
-            continue;
-        s_held[idx] = on;
-        set_button(order[i], on);
-        if (getenv("RECOMP_TOUCH_TRACE"))
-            TLOG("dpad %s %s", name[i], on ? "on" : "off");
-    }
+    for (i = 0; i < 4; i++)
+        if (kArrowOrder[i] == button)
+            return i;
+    return -1;
 }
 
-static void dpad_start(const control *c, float px, float py)
+static void dpad_start(const control *c, touch_finger *f, float px, float py)
 {
-    float cx = 0.0f, cy = 0.0f, sw = DPAD_SWITCH * (float)s_win_h;
-    int i, n = 0, bits = 0;
+    float cx = 0.0f, cy = 0.0f, sw = TOUCH_DP_SWITCH * (float)s_win_h;
+    int i, n = 0;
 
     for (i = 0; i < CONTROL_COUNT; i++)
         if (c[i].kind == KIND_ARROW) {
@@ -624,39 +722,13 @@ static void dpad_start(const control *c, float px, float py)
     cy /= (float)n;
 
     /* Where it landed on the pad is the first direction, corners included. */
-    if (py - cy <= -sw * 0.6f) bits |= 1;
-    if (py - cy >=  sw * 0.6f) bits |= 2;
-    if (px - cx <= -sw * 0.6f) bits |= 4;
-    if (px - cx >=  sw * 0.6f) bits |= 8;
-
-    s_dp_ox = px;
-    s_dp_oy = py;
-    s_dp_bits = bits;
-    dpad_apply(c, bits);
+    touch_dpad_land(f, touch_dpad_land_bits(px, py, cx, cy, sw), px, py);
 }
 
-static void dpad_motion(const control *c, float px, float py)
+static void dpad_motion(const control *c, touch_finger *f, float px, float py)
 {
-    float dx = px - s_dp_ox, dy = py - s_dp_oy;
-    float sw = DPAD_SWITCH * (float)s_win_h;
-    int bits = s_dp_bits;
-
-    if (fabsf(dx) >= sw || fabsf(dy) >= sw) {
-        bits = 0;
-        if (dx <= -sw) bits |= 4; else if (dx >= sw) bits |= 8;
-        if (dy <= -sw) bits |= 1; else if (dy >= sw) bits |= 2;
-    }
-    if (bits != s_dp_bits) {
-        s_dp_bits = bits;
-        dpad_apply(c, bits);
-    }
-}
-
-static void dpad_end(const control *c)
-{
-    dpad_apply(c, 0);
-    s_dp_bits = 0;
-    s_dp_id = -1;
+    if (touch_dpad_slide(f, px, py, TOUCH_DP_SWITCH * (float)s_win_h))
+        apply_buttons(c);
 }
 
 /* The button under a finger, or the stick of that half of the screen. */
@@ -827,27 +899,34 @@ static int nearest_button(const control *c, unsigned mask, float px, float py)
 }
 
 /* The pad state is the union of every finger's set, so two fingers may hold the
- * same button and one of them lifting does not release it. */
+ * same button and one of them lifting does not release it. A D-pad finger's
+ * directions ride in the same union (touch_pad_dpad.h), so no other control's
+ * press, move or release can clear a held direction. */
 static void apply_buttons(const control *c)
 {
-    static unsigned logged;
-    unsigned all = 0;
-    int i, f;
+    int arrow_ctrl[4];
+    unsigned all;
+    int i;
 
-    for (f = 0; f < s_nfingers; f++)
-        all |= s_fingers[f].buttons;
-    if (all != logged) {
-        logged = all;
+    for (i = 0; i < 4; i++)
+        arrow_ctrl[i] = arrow_index(c, kArrowOrder[i]);
+    all = touch_fingers_union(s_fingers, s_nfingers, arrow_ctrl);
+    if (all != s_buttons_logged) {
+        s_buttons_logged = all;
         TLOG("buttons %04x", all);
     }
     for (i = 0; i < (int)s_nctrl; i++) {
         int want = (int)((all >> i) & 1u);
+        int dir;
 
         if (s_held[i] == want)
             continue;
         s_held[i] = want;
         if (c[i].button != BTN_NONE)
             set_button(c[i].button, want);
+        if (c[i].kind == KIND_ARROW && getenv("RECOMP_TOUCH_TRACE") &&
+            (dir = arrow_dir_of(c[i].button)) >= 0)
+            TLOG("dpad %s %s", kArrowName[dir], want ? "on" : "off");
     }
 }
 
@@ -892,6 +971,7 @@ static void touch_pad_start(void)
     s_enabled = 1;
     s_pad_present = pad_present();
     xbox_pad_override = touch_report;
+    touch_script_start();
     {
         int n = SDL_NumJoysticks(), i;
 
@@ -1062,9 +1142,8 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
                 return;
 
             if (ctrl[index].kind == KIND_ARROW) {
-                if (s_dp_id >= 0)
-                    return;             /* one finger owns the D-pad */
-                s_dp_id = id;
+                /* Each finger on the D-pad keeps its own direction bits: a
+                 * second finger may hold another direction at the same time. */
             } else if (ctrl[index].kind == KIND_STICK) {
                 /* A stick centres under the finger, kept fully on screen; one
                  * finger per stick. */
@@ -1086,15 +1165,16 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
                 if (!mask)
                     mask = 1u << index;
             }
-            s_fingers[s_nfingers].id = id;
-            s_fingers[s_nfingers].ctrl = index;
-            s_fingers[s_nfingers].buttons = mask;
+            s_fingers[s_nfingers] = (touch_finger){ (uint64_t)id, index, mask,
+                                                    0, 0.0f, 0.0f };
             s_nfingers++;
 
-            if (ctrl[index].kind == KIND_ARROW)
-                dpad_start(ctrl, px, py);
-            else if (ctrl[index].kind != KIND_STICK)
+            if (ctrl[index].kind == KIND_ARROW) {
+                dpad_start(ctrl, &s_fingers[s_nfingers - 1], px, py);
                 apply_buttons(ctrl);
+            } else if (ctrl[index].kind != KIND_STICK) {
+                apply_buttons(ctrl);
+            }
 
             if (getenv("RECOMP_TOUCH_TRACE"))
                 TLOG("down id=%lld %.0f,%.0f -> %d %s", (long long)id, (double)px,
@@ -1110,16 +1190,14 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
                 return;
             px = e->tfinger.x * (float)s_win_w;
             py = e->tfinger.y * (float)s_win_h;
-            if (id == s_dp_id) {
-                dpad_motion(ctrl, px, py);
+            index = s_fingers[slot].ctrl;
+            if (ctrl[index].kind == KIND_ARROW) {
+                dpad_motion(ctrl, &s_fingers[slot], px, py);
                 return;
             }
-            index = s_fingers[slot].ctrl;
             if (ctrl[index].kind != KIND_STICK) {
-                if (ctrl[index].kind != KIND_ARROW) {
-                    s_fingers[slot].buttons = buttons_at(ctrl, px, py);
-                    apply_buttons(ctrl);
-                }
+                s_fingers[slot].buttons = buttons_at(ctrl, px, py);
+                apply_buttons(ctrl);
                 return;
             }
             stick = ctrl[index].index;
@@ -1143,8 +1221,6 @@ void touch_pad_event(const SDL_Event *e, SDL_Renderer *ren)
             if (slot < 0)
                 return;
             index = s_fingers[slot].ctrl;
-            if (id == s_dp_id)
-                dpad_end(ctrl);
             s_fingers[slot] = s_fingers[--s_nfingers];
             if (getenv("RECOMP_TOUCH_TRACE"))
                 TLOG("up id=%lld -> %d %s", (long long)id, index, ctrl[index].label);
