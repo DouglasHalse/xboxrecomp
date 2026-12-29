@@ -69,6 +69,23 @@ extern uint32_t xbox_AllocThreadTib(void);
  * the bus interrupt level is what the XDK passes. */
 #define OHCI_VECTOR  1
 
+/* Ordering between the driver's stores and this file's reads of them.
+ *
+ * The driver builds endpoint and transfer descriptors with plain stores (the
+ * recompiled code has no fences -- recomp_types.h emits a volatile store and
+ * nothing else) and the controller thread reads them with plain loads. On
+ * x86-64 that happens to work: the TSO store order keeps the builder's stores
+ * in programme order. arm64 does not, and the reporter's device is arm64.
+ * So the register write that publishes the driver's work is fenced
+ * (ohci_write), the controller thread fences before it reads the lists, and
+ * the checks in ohci_td_reason refuse a descriptor whose fields still do not
+ * form the set the driver builds. */
+#if defined(_MSC_VER)
+#  define OHCI_FENCE() MemoryBarrier()
+#else
+#  define OHCI_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+
 /* ---- OHCI 1.0a operational registers, by byte offset ------------------- */
 #define HcRevision              0x00
 #define HcControl               0x04
@@ -101,6 +118,8 @@ extern uint32_t xbox_AllocThreadTib(void);
 
 /* HcCommandStatus */
 #define CS_HCR                  0x00000001u   /* host controller reset       */
+#define CS_CLF                  0x00000002u   /* control list filled         */
+#define CS_BLF                  0x00000004u   /* bulk list filled            */
 
 /* HcInterruptStatus / Enable */
 #define INTR_SO                 0x00000001u   /* scheduling overrun          */
@@ -177,6 +196,11 @@ typedef struct {
      * thread watches it to tell a source nobody is servicing from one that
      * is simply busy -- see the delivery loop. */
     volatile unsigned ack_seq;
+    /* Whether the driver has ever written ControlListFilled or BulkListFilled
+     * (HcCommandStatus). Until it has, the lists are walked on the tick as
+     * they always were; after that a list is walked only once the driver has
+     * filled it again -- see ohci_list_filled. */
+    int      clf_seen, blf_seen;
 } OhciController;
 
 static OhciController s_hc[2];
@@ -191,6 +215,11 @@ static unsigned s_ndp = OHCI_PORTS;
 static int s_npads = 1;          /* RECOMP_USB_PADS */
 static int s_enabled;
 static int s_trace;
+/* RECOMP_OHCI_TDCHECK -- what the walker does about a descriptor snapshot
+ * that is not a valid OHCI TD (see ohci_td_reason): 0 off, 1 the OHCI rules,
+ * 2 the OHCI rules plus the matched-set check (span == L, SETUP L == 0),
+ * 3 = 2 logged but not refused.  Read in xbox_OhciInit. */
+static int s_tdcheck = 1;
 
 static uint32_t *reg_of(OhciController *hc, uint32_t off)
 {
@@ -246,6 +275,13 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
     if (!r)
         return;
 
+    /* A register write is the driver publishing what it has built: the ring,
+     * then HcCommandStatus (ControlListFilled), or the enable the controller
+     * thread gates on. Order everything the driver has stored already before
+     * the register changes -- on arm64 nothing else does (the write reaches
+     * the controller thread by way of hc->reg, a plain array). */
+    OHCI_FENCE();
+
     if (s_trace) {
         static unsigned n;
         if (n++ < 600)
@@ -261,10 +297,16 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
         /* HCR is self-clearing: the controller resets and drops the bit, and
          * a driver polls for exactly that. Leaving it set is a hang, and it
          * is the first thing a driver does, so it would be the only thing
-         * anyone ever saw of this file. */
-        *r |= v;
+         * anyone ever saw of this file.
+         *
+         * Atomic because the controller thread clears the filled bits while
+         * the driver sets them: a plain read-modify-write on either side
+         * swallows the other's write (a lost kick). */
+        InterlockedOr((volatile LONG *)r, (LONG)v);
+        if (v & CS_CLF) hc->clf_seen = 1;
+        if (v & CS_BLF) hc->blf_seen = 1;
         if (*r & CS_HCR) {
-            *r &= ~CS_HCR;
+            *r &= ~(CS_HCR | CS_CLF | CS_BLF);   /* a reset empties both    */
             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
             hc->reg[HcInterruptStatus / 4] = 0;
             hc->reg[HcInterruptEnable / 4] = 0;
@@ -287,16 +329,18 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
                 wr32(hcca + HCCA_DONE_HEAD, 0);
             hc->reg[HcDoneHead / 4] = 0;
         }
-        *r &= ~v;                       /* write 1 to clear                 */
+        InterlockedAnd((volatile LONG *)r, ~(LONG)v);  /* write 1 to clear   */
         hc->ack_seq++;
         return;
 
     case HcInterruptEnable:
-        hc->reg[HcInterruptEnable / 4] |= v;
+        InterlockedOr((volatile LONG *)&hc->reg[HcInterruptEnable / 4],
+                      (LONG)v);
         return;
 
     case HcInterruptDisable:
-        hc->reg[HcInterruptEnable / 4] &= ~v;
+        InterlockedAnd((volatile LONG *)&hc->reg[HcInterruptEnable / 4],
+                       ~(LONG)v);
         return;
 
     case HcFmNumber:
@@ -358,7 +402,8 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
             if (*ps & PORT_CCS)
                 *ps |= PORT_PES;
             *ps |= PORT_PRSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            InterlockedOr((volatile LONG *)&hc->reg[HcInterruptStatus / 4],
+                          (LONG)INTR_RHSC);
         }
         return;
     }
@@ -413,6 +458,8 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
 #define TD_CC_NOERROR  0u
 #define TD_CC_STALL    4u
 #define TD_CC_DATAUNDERRUN 9u
+#define TD_CC_NOTACCESSED  0xEu     /* what a driver sets before it queues   */
+#define TD_CC_REFUSED  0x10u        /* ohci_do_td's "not completed": 4 bits  */
 #define TD_ROUNDING    (1u << 18)   /* bufferRounding: a short packet is fine */
 
 
@@ -555,6 +602,75 @@ static uint8_t *guest_ptr(uint32_t va, uint32_t bytes)
          ? XBOX_HOST(va) : NULL;
 }
 
+/* ---- transfer descriptor validation ------------------------------------ */
+
+enum { TD_OK = 0, TD_BAD_CC, TD_BAD_SETUP, TD_BAD_SPAN, TD_BAD_L, TD_BAD_NEXT,
+       TD_BAD_N };
+
+static const char *const s_tdwhy[TD_BAD_N] = {
+    "-", "cc", "setup-span", "span!=L", "setup-L", "next"
+};
+static unsigned s_tdrefuse[TD_BAD_N];
+static unsigned s_tdrefuse_lines;
+
+/* The byte count a driver derives from a transfer descriptor.
+ *
+ * Its completion handler reads CBP back (the value ohci_do_td wrote) and,
+ * from CBP, BE and the TD's length byte L (byte td+0x1d, an XAPI USB stack
+ * field kept beside the OHCI dwords), computes the transferred length as
+ * L - 1 - ((BE - CBP) mod 4096) -- negative when the triple is not a matched
+ * set. Every transfer the driver builds has the byte count equal to the buffer
+ * span (BE - CBP + 1); the 8-byte SETUP packet is the one exception (DP =
+ * Setup, span 8, L 0). A descriptor whose span is longer than L is usually
+ * one the walker read while the driver was still writing it: the driver's
+ * stores are plain and these loads are plain (see OHCI_FENCE), so on arm64 a
+ * TD can show CC = NotAccessed with a mix of old and new fields. Completing
+ * one is what gave issue #74 its negative count (0xFFFFF198) and the runaway
+ * copy in the completion's callback. */
+static uint32_t ohci_td_span(uint32_t cbp, uint32_t be)
+{
+    return (cbp && be >= cbp) ? be - cbp + 1u : 0u;
+}
+
+/* 0 when the walker may act on this snapshot; why not otherwise. L is read
+ * from the descriptor only when the matched-set check is on (with_L): the
+ * length byte is an XAPI layout field, not an OHCI one, so mode 1 leaves it
+ * alone for a driver that keeps something else there. */
+static unsigned ohci_td_reason(uint32_t td, uint32_t info, uint32_t cbp,
+                               uint32_t be, int with_L)
+{
+    uint32_t span = ohci_td_span(cbp, be);
+    unsigned dp   = (info >> 19) & 3u;
+    unsigned L    = with_L ? ((rd32(td + 0x1c) >> 8) & 0xFFu) : 0u;
+
+    if (((info >> 28) & 0xFu) != TD_CC_NOTACCESSED)
+        return TD_BAD_CC;               /* not published to the HC       */
+    if (dp == TD_DP_SETUP) {
+        if (span != 8u)
+            return TD_BAD_SETUP;        /* the setup packet is 8 bytes   */
+        if (with_L && L != 0u)
+            return TD_BAD_L;
+    } else if (with_L && span != L) {
+        return TD_BAD_SPAN;             /* the matched-set invariant     */
+    }
+    return TD_OK;
+}
+
+static void ohci_td_refused(OhciController *hc, uint32_t td, unsigned why,
+                            uint32_t info, uint32_t cbp, uint32_t be)
+{
+    if (why >= TD_BAD_N)
+        why = TD_BAD_N - 1;
+    s_tdrefuse[why]++;
+    if (s_tdrefuse_lines++ < 32) {
+        fprintf(stderr, "  [OHCI%d] TORN td=%08X why=%s info=%08X cbp=%08X "
+                        "be=%08X span=%u L=%u\n",
+                hc->index, td, s_tdwhy[why], info, cbp, be,
+                ohci_td_span(cbp, be), (rd32(td + 0x1c) >> 8) & 0xFFu);
+        fflush(stderr);
+    }
+}
+
 /* Transfer counts for RECOMP_USB_STATS: input reports served, control
  * transfer stages, and OUT packets (rumble) by endpoint. */
 static unsigned long s_n_report, s_n_ctrl, s_n_out_ep0, s_n_out_other;
@@ -570,6 +686,18 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
     uint32_t endpoint = (ed0 >> 7) & 0xFu;
     int      moved = 0;
     int      pad = ohci_pad_for(ed0);
+
+    /* Only a descriptor the driver has published, with the fields it
+     * published together -- see ohci_td_reason. A refusal writes nothing; the
+     * walker stops at this TD and the driver finishes it and kicks again. */
+    if (s_tdcheck) {
+        unsigned why = ohci_td_reason(td, info, cbp, be, s_tdcheck >= 2);
+        if (why) {
+            ohci_td_refused(hc, td, why, info, cbp, be);
+            if (s_tdcheck != 3)
+                return TD_CC_REFUSED;
+        }
+    }
 
     if (pad < 0)
         return TD_CC_NOERROR;   /* no device at that address: ignore */
@@ -750,7 +878,22 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
             && guest_ok(head & ED_PTR_MASK, 16) && ++tguard < 64) {
             uint32_t td = head & ED_PTR_MASK;
             uint32_t next = rd32(td + 8) & ED_PTR_MASK;
-            uint32_t cc = ohci_do_td(hc, ed0, td);
+            uint32_t cc;
+
+            /* A TD the driver has not finished has no NextTD yet (it writes
+             * it last), and a retired one's is whatever the free list left
+             * there. Either would be written into HeadP below, where a value
+             * outside guest memory wedges the endpoint on a pointer nobody
+             * can follow. */
+            if (s_tdcheck && s_tdcheck != 3 && next && !guest_ok(next, 16)) {
+                uint32_t ti = rd32(td);
+                ohci_td_refused(hc, td, TD_BAD_NEXT, ti, rd32(td + 4),
+                                rd32(td + 12));
+                break;
+            }
+            cc = ohci_do_td(hc, ed0, td);
+            if (cc == TD_CC_REFUSED)
+                break;                  /* nothing written; HeadP stays */
 
             /* Report the outcome where the driver reads it, then put the
              * descriptor on the done queue, newest first. */
@@ -780,7 +923,8 @@ static void ohci_publish_done(OhciController *hc, uint32_t done_head)
     if (hcca)
         wr32(hcca + HCCA_DONE_HEAD, done_head);
     hc->reg[HcDoneHead / 4] = done_head;
-    hc->reg[HcInterruptStatus / 4] |= INTR_WDH;
+    InterlockedOr((volatile LONG *)&hc->reg[HcInterruptStatus / 4],
+                  (LONG)INTR_WDH);
 }
 
 /* Both runners add to the caller's done queue rather than publishing their
@@ -789,6 +933,34 @@ static int ohci_run_control_list(OhciController *hc, uint32_t *done_head)
 {
     return ohci_walk_eds(hc, hc->reg[HcControlHeadED / 4] & ED_PTR_MASK,
                          done_head);
+}
+
+/* May the HC start this list?  It may when the driver has filled it since the
+ * last walk, and the filled bit is cleared here, as the HC clears it when it
+ * starts the list (OHCI 1.0a 7.1.3, HcCommandStatus):
+ *
+ *   "As long as ControlListFilled is 0, HC will not start processing the
+ *    Control list.  If CLF is 1, HC will start processing the Control list
+ *    and will set ControlListFilled to 0."
+ *
+ * Clearing it before the walk rather than after it is what makes the driver's
+ * next fill write a fresh kick: the builder writes the ring, publishes TailP
+ * last and only then writes the filled bit, so a walk that starts on that
+ * write reads a ring that is finished.  It is atomic against the driver's
+ * write for the same reason: the two threads set and clear the same bit, and
+ * a read-modify-write on one side can swallow the other's write.
+ *
+ * A driver that has never written the filled bit for this list is walked on
+ * the tick as before -- there is nothing to gate on until it does. */
+static int ohci_list_filled(OhciController *hc, uint32_t bit, int *seen)
+{
+    LONG old;
+
+    if (!*seen)
+        return 1;
+    old = InterlockedAnd((volatile LONG *)&hc->reg[HcCommandStatus / 4],
+                         (LONG)~(LONG)bit);
+    return (old & (LONG)bit) != 0;
 }
 
 /* The periodic list for the current frame.
@@ -852,11 +1024,15 @@ static int ohci_run_periodic_list(OhciController *hc, uint32_t *done_head)
             last = now;
             fprintf(stderr, "  [OHCI%d] stats: %u periodic transfers; "
                     "reports %lu setups %lu out0 %lu outN %lu; "
-                    "ctl=%08X ien=%08X ists=%08X irql-depth=%d",
+                    "ctl=%08X ien=%08X ists=%08X irql-depth=%d "
+                    "tdrefuse cc/%u setup/%u spanL/%u sL/%u next/%u",
                     hc->index, total, s_n_report, s_n_ctrl, s_n_out_ep0,
                     s_n_out_other, hc->reg[HcControl / 4],
                     hc->reg[HcInterruptEnable / 4],
-                    hc->reg[HcInterruptStatus / 4], xbox_IrqlRaisedCount());
+                    hc->reg[HcInterruptStatus / 4], xbox_IrqlRaisedCount(),
+                    s_tdrefuse[TD_BAD_CC], s_tdrefuse[TD_BAD_SETUP],
+                    s_tdrefuse[TD_BAD_SPAN], s_tdrefuse[TD_BAD_L],
+                    s_tdrefuse[TD_BAD_NEXT]);
             {
                 uint32_t c = hc->reg[HcControlHeadED / 4] & ED_PTR_MASK;
                 int n;
@@ -980,7 +1156,8 @@ static void ohci_raise(OhciController *hc, uint32_t source)
     uint32_t enable = hc->reg[HcInterruptEnable / 4];
     int claimed;
 
-    hc->reg[HcInterruptStatus / 4] |= source;
+    InterlockedOr((volatile LONG *)&hc->reg[HcInterruptStatus / 4],
+                  (LONG)source);
 
     if (!(enable & INTR_MIE) || !(enable & source))
         return;
@@ -1113,6 +1290,11 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         if (!(enable & INTR_MIE))
             continue;
 
+        /* The driver's stores, as published by the register write that
+         * followed them (ohci_write's fence), are visible before the lists
+         * are read -- the acquire half of the pair. */
+        OHCI_FENCE();
+
         /* Plug the device in once, after the driver is running and listening.
          * Presenting it earlier does not work: the driver clears the connect
          * change during its own bring-up scan, and a reset clears interrupt
@@ -1128,7 +1310,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
             if (port >= s_ndp) port = s_ndp - 1u;
             hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            InterlockedOr((volatile LONG *)&hc->reg[HcInterruptStatus / 4],
+                          (LONG)INTR_RHSC);
             plugged = 1;
             s_plugged_pads = 1;
             first_port = port;
@@ -1146,7 +1329,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             if (++settle > 50) {                 /* ~1 s after the last */
                 unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
                 hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+                InterlockedOr((volatile LONG *)&hc->reg[HcInterruptStatus / 4],
+                              (LONG)INTR_RHSC);
                 fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
                         s_plugged_pads + 1, port + 1, 10);
                 fflush(stderr);
@@ -1178,14 +1362,20 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
              * controller zeroes, so a dword write is what hardware does. */
             if (hcca)
                 wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
-            hc->reg[HcInterruptStatus / 4] |= INTR_SF;
+            InterlockedOr((volatile LONG *)&hc->reg[HcInterruptStatus / 4],
+                          (LONG)INTR_SF);
         }
 
         /* Be the bus master. ControlListEnable in HcControl says the driver
          * wants the list walked; ControlListFilled says it has put something
-         * on it. Walking on the tick rather than only when CLF is written
-         * costs a read of a guest dword and means a descriptor queued without
-         * rewriting CLF is still moved -- which is legal, and drivers do it. */
+         * on it, and a list is started only when the driver has filled it
+         * (ohci_list_filled takes the bit, as the spec has the HC clear it
+         * when it starts the list). The list used to be walked on the tick
+         * whether or not the driver had filled it, which reads a ring the
+         * driver may still be writing: HeadP is published before TailP, and a
+         * descriptor read half-built is what ohci_td_reason guards against. A
+         * driver that never writes the filled bit is walked on the tick as
+         * before. */
         /* Not while the driver still owes us an acknowledgement.
          *
          * HccaDoneHead belongs to the driver from the moment WDH is set
@@ -1217,17 +1407,15 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * list is walked the same way and a driver that puts a transfer
          * there is owed the same service. */
         if ((control & 0x20u)
-         && guest_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)) {
-            if (ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK,
-                              &pass_done))
-                hc->reg[HcCommandStatus / 4] &= ~0x04u;   /* BLF consumed */
-        }
+         && guest_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)
+         && ohci_list_filled(hc, CS_BLF, &hc->blf_seen))
+            ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK,
+                          &pass_done);
 
         if ((control & 0x10u)
-         && guest_ok(hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, 16)) {
-            if (ohci_run_control_list(hc, &pass_done))
-                hc->reg[HcCommandStatus / 4] &= ~0x02u;   /* CLF consumed */
-        }
+         && guest_ok(hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, 16)
+         && ohci_list_filled(hc, CS_CLF, &hc->clf_seen))
+            ohci_run_control_list(hc, &pass_done);
 
         /* One done queue per pass, covering all three lists.
          *
@@ -1356,6 +1544,11 @@ void xbox_OhciInit(void)
 
     s_enabled = 1;
     s_trace   = getenv("RECOMP_USB_TRACE") != NULL;
+    {
+        const char *spec = getenv("RECOMP_OHCI_TDCHECK");
+        if (spec) s_tdcheck = atoi(spec);
+        if (s_tdcheck < 0 || s_tdcheck > 3) s_tdcheck = 1;
+    }
     {
         const char *hcspec = getenv("RECOMP_USB_HC");
         const char *ndpspec = getenv("RECOMP_USB_NDP");
